@@ -166,6 +166,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 [Omni] decode 3.9 tok/s
 ```
 
+> 真机部署的完整步骤（含排查表）见 [`docs/android.md`](docs/android.md)。
+
 ### 2.5 桌面端先验一遍（不需要 Android）
 
 ```bash

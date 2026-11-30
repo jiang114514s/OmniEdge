@@ -2,6 +2,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.2.3] - 2025-12-01
+
+### Added
+
+- `tools/hostcheck/`：最小 `jni.h` / `android/log.h` 桩头文件，**没有 NDK 也能编译 JNI 胶水**，
+  从而抓出"签名对不上、编译期看不出来"的错误（`omni_jni.cpp` 与 `cpu_affinity.cpp` 均已通过）。
+- CI 新增 `jni-hostcheck` 与 `cli` 两个 job；`make jni-check` 本地可用。
+
+### Fixed
+
+- `scripts/publish_release.py`：给所有 API 调用加"30s 超时 + 4 次退避重试 + 每 10 个文件打印进度"。
+  之前一次 blob 上传读超时会让脚本永久卡住（看起来像死掉），本次发布就是被它卡了十几分钟。
+
 ## [0.2.2] - 2025-12-01
 
 ### Added

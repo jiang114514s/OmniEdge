@@ -36,6 +36,37 @@ jobs:
       - name: 单元测试（Q4 量化/点积/线程池/KV 分页）
         run: ./build/test_ops
 
+  jni-hostcheck:
+    # 没有 NDK 也能查 JNI 签名错误：用最小桩头文件编译
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 用桩 jni.h 编译 JNI 胶水
+        run: |
+          g++ -std=c++17 -c -Itools/hostcheck -Icore_engine/include \
+            android_app/app/src/main/cpp/omni_jni.cpp -o /tmp/jni.o
+          g++ -std=c++17 -c -Itools/hostcheck -Icore_engine/include \
+            android_app/app/src/main/cpp/cpu_affinity.cpp -o /tmp/aff.o
+
+  cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - name: 构建 omni_cli 并跑通推理
+        run: |
+          python converter/tests/make_tiny_model.py
+          python converter/convert.py --model converter/tests/tiny_qwen \
+            --out models/tiny.omniex --backend reference
+          mkdir -p build
+          g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -Icore_engine/include \
+            tools/omni_cli.cpp core_engine/src/*.cpp -o build/omni_cli -lpthread
+          ./build/omni_cli info models/tiny.omniex
+          ./build/omni_cli bench models/tiny.omniex 8 16
+
   parity:
     runs-on: ubuntu-latest
     steps:
