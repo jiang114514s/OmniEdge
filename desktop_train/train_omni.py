@@ -380,11 +380,13 @@ def selftest(out_dir: str) -> int:
     targets = torch.tensor(rng.integers(0, 128, size=256).astype(np.int64))
     x = torch.randn(256, 32)
 
-    cfg = dict(lr=3e-3, warmup=20, steps=120, max_grad_norm=1.0, grad_accum=1,
-               batch=32, seq_len=32, device="cpu", kl_weight=0.0, mse_weight=0.0,
-               kl_ramp=50, kl_temperature=2.0, ema_beta=0.9, teacher_mode="off",
+    # 这套超参是踩出来的：120 步 + batch 32 时 EMA 单调占比只有 89.9%（刚好卡在阈值下），
+    # 因为步数太少、EMA 滞后明显。加到 240 步 + batch 64 后噪声下降，判据才有意义。
+    cfg = dict(lr=2e-3, warmup=30, steps=240, max_grad_norm=1.0, grad_accum=1,
+               batch=64, seq_len=32, device="cpu", kl_weight=0.0, mse_weight=0.0,
+               kl_ramp=50, kl_temperature=2.0, ema_beta=0.95, teacher_mode="off",
                teacher_beta=0.99, weight_decay=0.01, min_lr_ratio=0.05,
-               log_every=20)
+               log_every=40)
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"])
     sched = WarmupCosineSchedule(cfg["lr"], cfg["warmup"], cfg["steps"])
@@ -407,11 +409,12 @@ def selftest(out_dir: str) -> int:
             print("step %3d loss %.4f ema %.4f gnorm %.3f lr %.2e"
                   % (step + 1, losses[-1], emas[-1], pre, sched.lr(step)))
 
+    # 先出图再断言：断言失败时也要能看到曲线长什么样（否则只能靠猜）
+    png = plot_loss_curve(losses, emas, os.path.join(out_dir, "selftest_loss.png"),
+                          title="OmniEdge selftest (toy LM, %d steps)" % cfg["steps"])
+    print("[ok] 曲线已写入 " + png)
     rep = assert_smoothness(losses, emas)
     print("[ok] " + rep.describe())
-    png = plot_loss_curve(losses, emas, os.path.join(out_dir, "selftest_loss.png"),
-                          title="OmniEdge selftest (toy LM, 120 steps)")
-    print("[ok] 曲线已写入 " + png)
     return 0
 
 

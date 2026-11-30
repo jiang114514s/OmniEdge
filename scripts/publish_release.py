@@ -36,6 +36,16 @@ SKIP_SUFFIX = {".pyc", ".omniex", ".part", ".so", ".o", ".a", ".apk", ".png", ".
                ".safetensors", ".gguf"}
 
 
+def keep_file(p: Path) -> bool:
+    """docs/assets 里的 PNG 是要提交的（README 要用），其余图片一律不发。"""
+    rel = p.relative_to(ROOT).as_posix()
+    if p.suffix == ".png":
+        return rel.startswith("docs/assets/")
+    if p.suffix in SKIP_SUFFIX:
+        return False
+    return True
+
+
 def call(token: str, method: str, path: str, payload=None):
     req = urllib.request.Request(
         API + path,
@@ -60,7 +70,7 @@ def collect():
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for fn in filenames:
             p = Path(dirpath) / fn
-            if p.suffix in SKIP_SUFFIX:
+            if not keep_file(p):
                 continue
             out.append(p)
     # models/ 与 data/ 只放 .gitkeep 与示例数据

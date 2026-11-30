@@ -81,6 +81,13 @@ OmniEdge 的 `desktop_train` 里把这三点逐个按住：
 > 诚实说明（写进 `ARCHITECTURE.md` 第 7 节）：**没有任何算法能保证 loss 数学上严格单调下降**。
 > 我们能做的是：让**期望下降速率恒定、方差极小、可视化曲线单调**。这三件事在代码里都有对应实现，也有对应的失败判据（见 `loss_scheduler.py` 的 `assert_smoothness`）。
 
+![真实训练曲线](docs/assets/selftest_loss.png)
+
+上面这张图不是画的示意图，是 `train_omni.py --selftest` 在 CPU 上跑 240 步真梯度下降的产物：
+**loss 4.9077 → 2.1892，EMA 单调占比 94.1%，尖峰 0 次，线性拟合 R² = 0.9641**。
+下面那条残差曲线是故意的 —— 它把"不完美"也画出来了：残差在 ±0.2 内呈抛物线，
+说明前段偏快、后段偏慢。想更直就加长 warmup、调小 `min_lr_ratio`，判据会告诉你有没有变好。
+
 ---
 
 ## 目录结构
@@ -166,17 +173,40 @@ Notebook 会：加载同一份 `.omniex` → 反量化成 fp32 shadow → 注入
 
 ---
 
+## 实测（不是估算，都在本机跑出来的）
+
+```bash
+python tests/run_all.py          # 11/11 通过
+```
+
+| 检查项 | 实测结果 |
+|---|---|
+| .omniex 往返（写 → 读 → 校验） | 21 张量 / 62.5 KB / 每个张量 64B 对齐 / payload sha256 一致 |
+| Q4_0 量化器 vs C++ 语义 | 逐字节一致（6 组不同量级随机数据） |
+| 坏文件拒绝 | magic / version / meta_len / nbytes / data_offset / 截断 6 种篡改全部被拒 |
+| 分页 KV vs 稠密参考 | 700 步写读一致，页数 = ⌈700/128⌉，前缀回收正确 |
+| Warmup+Cosine | 峰值 2.00e-04，末端 1.00e-05（5%），warmup 段严格单调升 |
+| 真实训练（torch, CPU） | 240 步 loss 4.9077→2.1892，单调 94.1%，尖峰 0，R² 0.9641 |
+| C++ ↔ numpy 前向对齐 | 代码就绪，等 CI 编译 `test_forward` 后逐位比对（本机无编译器） |
+
+| 图 | 内容 |
+|---|---|
+| [`lr_schedule.png`](docs/assets/lr_schedule.png) | 手写 Warmup+Cosine 的真实形状与转折点 |
+| [`smoothness_judge.png`](docs/assets/smoothness_judge.png) | 判据长什么样：什么曲线会被拒、什么会通过 |
+| [`selftest_loss.png`](docs/assets/selftest_loss.png) | 真训练曲线 + 线性拟合 + 残差 |
+
 ## 当前状态
 
 | 模块 | 状态 |
 |---|---|
-| 目录/文档/格式规范 | ✅ 完成 |
-| `convert.py`（HF → .omniex） | ✅ 可运行（reference 后端为本机纯 Python 实现，llama.cpp/MNN 后端为 subprocess 封装） |
-| `core_engine` Q4_0 点积 + KV Cache + 大核线程池 | ✅ 头文件 + 实现 + 单元测试骨架 |
-| Android JNI / Kotlin / Gradle | ✅ 骨架可编译（llama.cpp 通过 `llama_shim.h` 弱依赖注入） |
-| `colab_train.ipynb` 手写循环 | ✅ 可运行骨架（CPU 上 3 步验证） |
-| 真实 benchmark 数字 | ⬜ 等你在真机上跑 `scripts/bench.sh` |
-| 自研 IR 的正式编译器 | ⬜ Roadmap v0.2 |
+| 目录/文档/格式规范 | ✅ 完成（`converter/OMNIEX_SPEC.md` / `ARCHITECTURE.md` / `docs/parity.md`） |
+| `convert.py`（HF → .omniex） | ✅ 本机跑通（reference 后端；llama.cpp 走 GGUF 往返导入；MNN 产出对照） |
+| `verify_omniex.py` | ✅ 独立校验器 + 6 类篡改模糊测试 |
+| `core_engine` | ✅ 实现完成（Q4 算子 / 分页 KV / 大核线程池 / mmap loader / Qwen2 解码）⏳ 待 CI 编译验证 |
+| Android JNI / Kotlin / Gradle | ✅ 骨架完成 ⏳ 待真机（需要你的设备） |
+| `desktop_train` 手写循环 | ✅ 本机 CPU 实跑通过（torch 2.15 CPU） |
+| 真机 benchmark 数字 | ⬜ 需要设备（`docs/benchmark.md` 空表已准备好） |
+| 通用 IR | ⬜ Roadmap v0.2 |
 
 ---
 

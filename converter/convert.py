@@ -99,7 +99,7 @@ def log(msg: str) -> None:
 # ---------------------------------------------------------------- 量化内核
 # 注意：这三个函数是 .omniex 数值语义的“参考实现”。
 # C++ 侧 core_engine/src/omni_ops.cpp 与 Python 侧 desktop_train/train_omni.py
-# 必须与之逐位一致（tests/test_q4_parity.cpp 会验证）。
+# 必须与之逐位一致（core_engine/tests/test_forward.cpp + tests/run_all.py 会验证）。
 
 Q4_DT = np.dtype([("d", "<f2"), ("qs", "u1", (16,))])
 Q8_DT = np.dtype([("d", "<f2"), ("qs", "i1", (32,))])

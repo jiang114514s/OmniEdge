@@ -51,19 +51,41 @@ def parse(path: Path):
     if magic != b"OMNIEX\x00\x01":
         raise SystemExit("magic 不匹配：%r（期望 b'OMNIEX\\x00\\x01'）" % magic)
     (version, flags, arch_id, n_layer) = struct.unpack_from("<IIII", blob, 8)
+    if version != 1:
+        raise SystemExit("不支持的 version=%d（本工具只认 v1）" % version)
     (n_head, n_kv_head, head_dim, hidden) = struct.unpack_from("<IIII", blob, 24)
     (n_tensors, _res) = struct.unpack_from("<II", blob, 40)
     (meta_len, meta_off, data_off) = struct.unpack_from("<QQQ", blob, 48)
     (rope_theta, vocab) = struct.unpack_from("<fI", blob, 72)
+    if meta_off + meta_len > len(blob):
+        raise SystemExit("META 越界（meta_len=%d 超出文件）" % meta_len)
+    if data_off % ALIGN != 0:
+        raise SystemExit("data_offset=%d 未 %d 字节对齐" % (data_off, ALIGN))
+    if data_off > len(blob):
+        raise SystemExit("data_offset 超出文件")
     meta = json.loads(blob[meta_off:meta_off + meta_len].decode("utf-8"))
     entries = []
     dir_off = HEADER_SIZE + meta_len
+    if dir_off + n_tensors * ENTRY_SIZE > len(blob):
+        raise SystemExit("张量目录越界（n_tensors=%d）" % n_tensors)
     for i in range(n_tensors):
         raw = blob[dir_off + i * ENTRY_SIZE: dir_off + (i + 1) * ENTRY_SIZE]
         name, dtype, role, n_elem, off, nbytes, gsize, _ = struct.unpack("<28sIIQQQHH", raw)
-        entries.append(dict(name=name.rstrip(b"\x00").decode("utf-8"), dtype=dtype,
-                            role=role, n_elem=n_elem, offset=off, nbytes=nbytes,
-                            group_size=gsize))
+        name = name.rstrip(b"\x00").decode("utf-8")
+        # 严格校验放在 parse 里：任何消费方（校验器 / 训练脚本 / 未来工具）都会因此失败，
+        # 而不是等着某个越界访问在别处炸。
+        if dtype not in SIZE_TABLE:
+            raise SystemExit("%s: 未知 dtype=%d" % (name, dtype))
+        blk, bsz = SIZE_TABLE[dtype]
+        expect = (n_elem + blk - 1) // blk * bsz
+        if nbytes != expect:
+            raise SystemExit("%s: nbytes=%d 与 dtype/n_elem 期望值 %d 不符" % (name, nbytes, expect))
+        if off % ALIGN:
+            raise SystemExit("%s: offset=%d 未 %d 对齐" % (name, off, ALIGN))
+        if off + nbytes > len(blob):
+            raise SystemExit("%s: payload 越界（%d+%d > %d）" % (name, off, nbytes, len(blob)))
+        entries.append(dict(name=name, dtype=dtype, role=role, n_elem=n_elem,
+                            offset=off, nbytes=nbytes, group_size=gsize))
     return dict(blob=blob, version=version, flags=flags, arch_id=arch_id, n_layer=n_layer,
                 n_head=n_head, n_kv_head=n_kv_head, head_dim=head_dim, hidden=hidden,
                 n_tensors=n_tensors, meta=meta, data_offset=data_off, entries=entries)

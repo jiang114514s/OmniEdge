@@ -1,0 +1,52 @@
+# 跨语言数值对齐（Parity）
+
+## 为什么要专门写这份文档
+
+这套仓库里有**三份**数值实现：
+
+| 实现 | 位置 | 用途 |
+|---|---|---|
+| C++ 引擎 | `core_engine/` | 手机 / 桌面端真实推理 |
+| numpy 参考实现 | `converter/omni_ref.py` | 在无编译器环境里复算，供比对 |
+| PyTorch 训练视图 | `desktop_train/train_omni.py` 的 `QuantLinear` | 续训时前向就走量化语义 |
+
+三份实现只要有一处语义漂移，就会出现"训练 loss 很好、手机上胡说八道"这种最难查的 bug。
+所以本项目把"一致"当成**可执行断言**，不靠代码评审。
+
+## 被固定的六条规则
+
+1. **block 布局**：`{fp16 d; uint8 qs[16]}`，32 权重/块，18 字节，无 padding。
+2. **scale 语义**：`d = -amax/8`（负号来自 llama.cpp），因此 `q ∈ [-8, 7]`，
+   最负的极值会被裁到 7 —— 误差上界是 `|d|`，不是 `|d|/2`。
+3. **nibble 打包**：`qs[j] = q[j] | (q[j+16] << 4)`，低半字节是前半 16 个。
+4. **累加顺序**：点积按权重下标 0..31 的自然顺序累加到 fp32 累加器；
+   编译时 `-ffp-contract=off`、禁 `-ffast-math`，NEON 用 `vaddvq_f32` 纵向归约。
+5. **RoPE**：相邻两维 `(2i, 2i+1)` 成对旋转，`freq = theta^{-2i/head_dim}`，`theta=1e6`。
+6. **RMSNorm**：平方和用 double 累积，`eps=1e-6`，`x * (1/sqrt(mean+eps)) * w`。
+
+## 怎么验
+
+```bash
+python tests/run_all.py -k parity     # 有 test_forward 二进制时才真正比对
+```
+
+涉及 parity 的用例：
+
+| 用例 | 抓什么 |
+|---|---|
+| `test_quantizer_matches_cpp_semantics` | Python 量化器与 C++ `nearest_int`（银行家舍入）是否逐字节一致 |
+| `test_q4_nibble_layout` | nibble 顺序、`d` 的符号与取值 |
+| `test_q4_roundtrip_and_error_bound` | 误差上界是否符合真实语义（`|d|` 而非 `|d|/2`） |
+| `test_cpp_parity_if_binary_present` | 同一份 `.omniex` + 同一串 token，C++ 与 numpy 的 logits 差值 < 1e-4 |
+
+没有 C++ 二进制时最后一项会**显式跳过并打印原因**，绝不静默通过 —— 静默跳过是这类测试最常见的腐烂方式。
+
+## 常见漂移点（踩过的坑）
+
+| 现象 | 根因 | 定位方法 |
+|---|---|---|
+| 只有 x86 有差异 | 编译器把 `a*b+c` 合成 FMA | 检查是否真的加了 `-ffp-contract=off` |
+| 只有 ARM 有差异 | NEON 归约顺序不同（横向 vs 纵向） | 固定 `vaddvq_f32` 并按块顺序累加 |
+| 第 1 个 token 一致，后面逐渐漂 | RoPE 用了 fp16 预计算表 | 统一用 fp32 现场算（0.5B 规模开销可忽略） |
+| 训练正常、推理乱码 | 训练用 `F.linear` 原始权重，没走伪量化 | 确认 `QuantLinear` 真的替换了 q/k/v/o |
+| 词表维度分布异常 | embed 与 lm_head 的量化类型不一致 | 比对 META 里的 `quant.embed`/`quant.lm_head` |

@@ -1,9 +1,11 @@
 # OmniEdge 常用命令
-.PHONY: help convert tiny selftest cpp-test android clean
+.PHONY: help convert tiny selftest test assets cpp-test android clean
 
 help:
 	@echo "make tiny       - 生成迷你模型并转换+校验（无需联网）"
 	@echo "make selftest   - 跑训练调度器自检"
+	@echo "make test       - 全量自检（tests/run_all.py）"
+	@echo "make assets     - 重新生成 docs/assets 的图"
 	@echo "make cpp-test   - 编译并运行 core_engine 单元测试"
 	@echo "make convert    - 转换 Qwen2.5-0.5B（需要联网/HF）"
 	@echo "make android    - 构建 debug APK"
@@ -15,6 +17,13 @@ tiny:
 
 selftest:
 	python desktop_train/loss_scheduler.py
+	python desktop_train/train_omni.py --selftest --out-dir ./runs/selftest
+
+test:
+	python tests/run_all.py
+
+assets:
+	python tools/make_assets.py
 
 cpp-test:
 	cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine

@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: 安装最小依赖
+      - name: 安装最小依赖（只要 numpy）
         run: pip install numpy
       - name: 生成迷你模型 + 转换 + 校验
         run: |
@@ -22,18 +22,38 @@ jobs:
           python converter/convert.py --model converter/tests/tiny_qwen \
             --out models/tiny.omniex --backend reference
           python converter/verify_omniex.py models/tiny.omniex --check-sha
-      - name: 训练侧读取
-        run: python desktop_train/omniex_io.py models/tiny.omniex
-      - name: 调度器与平滑度判据
-        run: python desktop_train/loss_scheduler.py
+      - name: 全量自检（格式模糊测试 / 量化语义 / 分页 KV / 调度判据）
+        run: python tests/run_all.py
 
   cpp:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 构建 core_engine
+      - name: 构建 core_engine + 测试
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine
           cmake --build build -j
       - name: 单元测试（Q4 量化/点积/线程池/KV 分页）
         run: ./build/test_ops
+
+  parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - name: 构建参考前向程序
+        run: |
+          g++ -std=c++17 -O3 -ffp-contract=off -fno-fast-math \
+            -Icore_engine/include core_engine/tests/test_forward.cpp \
+            core_engine/src/*.cpp -o build_test_forward -lpthread
+      - name: C++ 与 numpy 参考实现逐位比对
+        run: |
+          mkdir -p build
+          cp build_test_forward build/test_forward
+          python converter/tests/make_tiny_model.py
+          python converter/convert.py --model converter/tests/tiny_qwen \
+            --out models/tiny.omniex --backend reference
+          python tests/run_all.py -k parity

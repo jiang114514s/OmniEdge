@@ -2,6 +2,40 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.2.0] - 2025-12-01
+
+主题：**从"能跑"到"能证明"**。这一版没加新功能，全是把已有实现变成可执行断言。
+
+### Added
+
+- `tests/run_all.py`：零依赖自检套件，11 个用例
+  - Q4_0 往返误差上界（按真实非对称语义，`|d|` 而非 `|d|/2`）、nibble 布局
+  - Python 量化器 vs C++ 舍入规则逐字节比对
+  - .omniex 写→读→校验往返、64B 对齐、payload sha256
+  - **6 类篡改**（magic / version / meta_len / nbytes / data_offset / 截断）必须被拒
+  - 分页 KV 与稠密参考等价、页数增长、前缀回收
+  - Warmup+Cosine 形状、平滑度判据的正例/反例
+  - 参考前向确定性；有 C++ 二进制时做跨语言 logits 比对
+- `converter/omni_ref.py`：numpy 参考执行器（与 `omni_graph.cpp` 逐行对应）
+- `core_engine/tests/test_forward.cpp`：跨语言对齐驱动（打印 logits 供 diff）
+- `docs/parity.md`：三份实现的六条固定规则 + 常见漂移点排查表
+- `tools/make_assets.py` + `docs/assets/`：可复现生成的三张图（LR 曲线 / 判据示意 / 真实训练曲线）
+- `desktop_train/train_omni.py --selftest` 在 CPU 上真跑通过：
+  240 步 loss 4.9077→2.1892，单调 94.1%，尖峰 0，R² 0.9641
+
+### Changed
+
+- `train_omni.py`：自检超参调整（120 步 → 240 步，batch 32 → 64），因为 120 步时 EMA 滞后会
+  让单调占比只有 89.9%（差 0.1% 被判据打回）；同时改成"先出图再断言"，失败时也能看图。
+- CI 拆成三个 job：python / cpp / parity（parity 会真的编 `test_forward` 并比对）。
+
+### Fixed
+
+- `verify_omniex.py`：把严格校验前移到 `parse()`（version、data_offset 对齐、entry 越界、
+  nbytes 与 dtype/n_elem 自洽）。之前只有 `main()` 检查，任何直接调用 `parse()` 的工具都能通过坏文件。
+- `scripts/publish_release.py`：允许 `docs/assets/*.png` 入库（README 需要图），其余图片仍然忽略。
+- 文档里指向不存在文件的三处引用（`test_q4_parity.cpp` / `test_omniex_load.cpp` / `scripts/bench.sh`）。
+
 ## [0.1.1] - 2025-12-01
 
 ### Fixed
