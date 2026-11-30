@@ -1,0 +1,8 @@
+# 训练侧依赖（Colab T4 / 本地 CPU 均可）
+torch>=2.1
+transformers>=4.41
+accelerate>=0.30
+matplotlib>=3.7
+numpy>=1.24
+# 只有下载/上传 HF 权重时需要
+huggingface_hub>=0.23

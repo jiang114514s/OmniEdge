@@ -1,0 +1,15 @@
+{
+  "arch": "qwen2",
+  "source": "D:\\全新架构\\OmniEdge\\converter\\tests\\tiny_qwen",
+  "created": "2026-11-30T14:14:07Z",
+  "quant": {
+    "default": "q4_0",
+    "embed": "q8_0",
+    "lm_head": "q8_0",
+    "norm": "f32"
+  },
+  "rope_theta": 1000000.0,
+  "tied_embeddings": false,
+  "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}{{ m.content }}<|im_end|>{% endfor %}\n",
+  "payload_sha256": "e5615efb077cd9deeab51e2212516c354ccb8f3e5ae62f1235ce4a64b6133b85"
+}

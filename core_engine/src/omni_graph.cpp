@@ -1,0 +1,245 @@
+// core_engine/src/omni_graph.cpp
+#include "omni/omni_graph.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstring>
+
+#include "omni/omni_ops.h"
+
+namespace omni {
+namespace {
+
+constexpr int kAttnQ = 0, kAttnK = 1, kAttnV = 2, kAttnO = 3;
+constexpr int kAttnNorm = 4, kFfnNorm = 5, kFfnGate = 6, kFfnUp = 7, kFfnDown = 8;
+constexpr int kLayerTensors = 9;
+
+double now_ms() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
+                       std::string* err) {
+    if (!file_.open(path, err)) return false;
+    const OmniHeader& h = file_.header();
+    n_layer_ = static_cast<int>(h.n_layer);
+    n_head_ = static_cast<int>(h.n_head);
+    n_kv_head_ = static_cast<int>(h.n_kv_head);
+    head_dim_ = static_cast<int>(h.head_dim);
+    hidden_ = static_cast<int>(h.hidden);
+    vocab_size_ = static_cast<int>(h.vocab_size);
+    rope_theta_ = h.rope_theta;
+    max_tokens_ = max_tokens;
+
+    pool_ = std::make_unique<ThreadPool>(n_threads, true);   // 注意：这里会绑定大核
+    kv_.init(n_layer_, n_kv_head_, head_dim_, max_tokens_);
+
+    if (!ensure_tensor("tok_embeddings.weight", &emb_, err)) return false;
+    if (!ensure_tensor("output_norm.weight", &out_norm_, err)) return false;
+    // tied embedding：没有独立 output.weight 时复用 embedding
+    if (!ensure_tensor("output.weight", &out_w_, err)) {
+        if (err) err->clear();
+        out_w_ = emb_;
+    }
+
+    layer_w_.assign(static_cast<size_t>(n_layer_) * kLayerTensors, TensorView{});
+    static const char* kNames[kLayerTensors] = {
+        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_o.weight",
+        "attn_norm.weight", "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight",
+        "ffn_down.weight",
+    };
+    for (int l = 0; l < n_layer_; ++l) {
+        for (int t = 0; t < kLayerTensors; ++t) {
+            const std::string name = "blk." + std::to_string(l) + "." + kNames[t];
+            TensorView& slot = layer_w_[static_cast<size_t>(l) * kLayerTensors + t];
+            if (!ensure_tensor(name.c_str(), &slot, err)) return false;
+        }
+    }
+    ffn_dim_ = static_cast<int>(layer_w_[kFfnGate].n_elem / static_cast<uint64_t>(hidden_));
+
+    // 一次性分配激活缓冲
+    const size_t h = static_cast<size_t>(hidden_);
+    const size_t q = static_cast<size_t>(n_head_) * head_dim_;
+    const size_t kv = static_cast<size_t>(n_kv_head_) * head_dim_;
+    const size_t f = static_cast<size_t>(ffn_dim_);
+    auto mk = [](size_t n) { return std::unique_ptr<float[]>(new float[n]); };
+    buffers_.push_back(mk(h));       // x_
+    x_ = buffers_.back().get();
+    buffers_.push_back(mk(h)); xn_ = buffers_.back().get();
+    buffers_.push_back(mk(q)); q_ = buffers_.back().get();
+    buffers_.push_back(mk(kv)); k_ = buffers_.back().get();
+    buffers_.push_back(mk(kv)); v_ = buffers_.back().get();
+    buffers_.push_back(mk(q)); attn_ = buffers_.back().get();
+    buffers_.push_back(mk(h)); proj_ = buffers_.back().get();
+    buffers_.push_back(mk(f)); gate_ = buffers_.back().get();
+    buffers_.push_back(mk(f)); up_ = buffers_.back().get();
+    buffers_.push_back(mk(h)); ffn_ = buffers_.back().get();
+    buffers_.push_back(mk(static_cast<size_t>(vocab_size_))); logits_ = buffers_.back().get();
+    // 每个 head 独占一段 scores，避免 head 并行时踩同一块缓冲（数据竞争）
+    buffers_.push_back(mk(static_cast<size_t>(max_tokens_) * static_cast<size_t>(n_head_)));
+    scores_ = buffers_.back().get();
+    return true;
+}
+
+bool Qwen2Runner::ensure_tensor(const char* name, TensorView* out, std::string* err) {
+    const TensorView* t = file_.find(name);
+    if (!t) {
+        if (err) *err = std::string("缺少张量: ") + name;
+        return false;
+    }
+    *out = *t;
+    return true;
+}
+
+float Qwen2Runner::dot_row(const TensorView& w, int64_t row, int64_t cols,
+                           const float* x) const {
+    switch (w.dtype) {
+        case DType::Q4_0: {
+            const auto* p = static_cast<const block_q4_0*>(w.data) + row * (cols / kQK);
+            return vec_dot_q4_0(p, x, cols);
+        }
+        case DType::Q8_0: {
+            const auto* p = static_cast<const block_q8_0*>(w.data) + row * (cols / kQK);
+            return vec_dot_q8_0(p, x, cols);
+        }
+        case DType::F16: {
+            const auto* p = static_cast<const uint16_t*>(w.data) + row * cols;
+            float acc = 0.0f;
+            for (int64_t i = 0; i < cols; ++i) acc += fp16_to_fp32(p[i]) * x[i];
+            return acc;
+        }
+        case DType::F32:
+        default: {
+            const auto* p = static_cast<const float*>(w.data) + row * cols;
+            return dot_f32(p, x, cols);
+        }
+    }
+}
+
+void Qwen2Runner::matmul(const TensorView& w, const float* x, float* y,
+                         int64_t rows, int64_t cols) const {
+    // 行间并行；每行内部串行 → 结果确定（同输入同输出，跨平台可复现）
+    float* out = y;
+    const TensorView* wt = &w;
+    const float* xt = x;
+    pool_->parallel_for(rows, [this, wt, xt, out, cols](int64_t begin, int64_t end) {
+        for (int64_t r = begin; r < end; ++r) out[r] = dot_row(*wt, r, cols, xt);
+    });
+}
+
+void Qwen2Runner::layer_forward(int layer, int pos) {
+    TensorView* L = &layer_w_[static_cast<size_t>(layer) * kLayerTensors];
+
+    // ---- 1. Attention 前 norm
+    rms_norm(x_, static_cast<const float*>(L[kAttnNorm].data), xn_, hidden_, 1e-6f);
+
+    // ---- 2. QKV 投影
+    matmul(L[kAttnQ], xn_, q_, n_head_ * head_dim_, hidden_);
+    matmul(L[kAttnK], xn_, k_, n_kv_head_ * head_dim_, hidden_);
+    matmul(L[kAttnV], xn_, v_, n_kv_head_ * head_dim_, hidden_);
+
+    // ---- 3. RoPE（位置编码必须在写 KV 之前）
+    rope_apply(q_, k_, n_head_, n_kv_head_, head_dim_, pos, rope_theta_);
+
+    // ---- 4. 写 KV 页
+    kv_.write(layer, pos, k_, v_);
+
+    // ---- 5. Attention：每个 head 独立，head 之间并行
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+    const int n_pos = pos + 1;
+    const int64_t hd = head_dim_;
+    float* attn = attn_;
+    float* qv = q_;
+    KvCache* kvp = &kv_;
+    float* scores_base = scores_;
+    const int scores_stride = max_tokens_;
+    pool_->parallel_for(n_head_, [&](int64_t begin, int64_t end) {
+        for (int64_t hh = begin; hh < end; ++hh) {
+            const int h = static_cast<int>(hh);
+            const int kvh = (n_kv_head_ > 0) ? (h * n_kv_head_ / n_head_) : 0;
+            const float* qh = qv + h * hd;
+            float* sc = scores_base + static_cast<size_t>(h) * static_cast<size_t>(scores_stride);
+            for (int t = 0; t <= pos; ++t) {
+                const float* kt = kvp->k_ptr(layer, t) + static_cast<size_t>(kvh) * hd;
+                sc[t] = dot_f32(qh, kt, hd) * scale;
+            }
+            softmax_inplace(sc, n_pos);
+            float* out = attn + h * hd;
+            for (int64_t d = 0; d < hd; ++d) out[d] = 0.0f;
+            for (int t = 0; t <= pos; ++t) {
+                const float* vt = kvp->v_ptr(layer, t) + static_cast<size_t>(kvh) * hd;
+                const float w = sc[t];
+                for (int64_t d = 0; d < hd; ++d) out[d] += w * vt[d];
+            }
+        }
+    });
+
+    // ---- 6. 输出投影 + 残差
+    matmul(L[kAttnO], attn_, proj_, hidden_, n_head_ * head_dim_);
+    vec_add(x_, proj_, hidden_);
+
+    // ---- 7. FFN 前 norm
+    rms_norm(x_, static_cast<const float*>(L[kFfnNorm].data), xn_, hidden_, 1e-6f);
+
+    // ---- 8. SwiGLU：gate/up 并行投影 → 激活 → down
+    matmul(L[kFfnGate], xn_, gate_, ffn_dim_, hidden_);
+    matmul(L[kFfnUp], xn_, up_, ffn_dim_, hidden_);
+    swiglu(gate_, up_, gate_, ffn_dim_);
+    matmul(L[kFfnDown], gate_, ffn_, hidden_, ffn_dim_);
+    vec_add(x_, ffn_, hidden_);
+}
+
+bool Qwen2Runner::forward(int32_t token, int pos, std::vector<float>* logits) {
+    // 词嵌入查表（embed 可能是 Q8_0/Q4_0/f16/f32，统一反量化到 x_）
+    const int64_t row = token;
+    const int64_t cols = hidden_;
+    if (emb_.dtype == DType::Q4_0) {
+        const auto* p = static_cast<const block_q4_0*>(emb_.data) + row * (cols / kQK);
+        dequantize_row_q4_0(p, x_, cols);
+    } else if (emb_.dtype == DType::Q8_0) {
+        const auto* p = static_cast<const block_q8_0*>(emb_.data) + row * (cols / kQK);
+        dequantize_row_q8_0(p, x_, cols);
+    } else if (emb_.dtype == DType::F16) {
+        const auto* p = static_cast<const uint16_t*>(emb_.data) + row * cols;
+        for (int64_t i = 0; i < cols; ++i) x_[i] = fp16_to_fp32(p[i]);
+    } else {
+        const auto* p = static_cast<const float*>(emb_.data) + row * cols;
+        std::memcpy(x_, p, sizeof(float) * static_cast<size_t>(cols));
+    }
+
+    // 按层预取（冷启动时把缺页摊到每层开头，而不是撞在第一步上）
+    for (int l = 0; l < n_layer_; ++l) {
+        file_.prefetch(layer_w_[static_cast<size_t>(l) * kLayerTensors + kAttnQ]);
+        layer_forward(l, pos);
+    }
+
+    rms_norm(x_, static_cast<const float*>(out_norm_.data), xn_, hidden_, 1e-6f);
+    matmul(out_w_, xn_, logits_, vocab_size_, hidden_);
+    if (logits) logits->assign(logits_, logits_ + vocab_size_);
+    return true;
+}
+
+bool Qwen2Runner::prefill(const int32_t* tokens, int n_tokens, std::vector<float>* logits) {
+    const double t0 = now_ms();
+    for (int i = 0; i < n_tokens; ++i) {
+        if (!forward(tokens[i], i, logits)) return false;
+    }
+    stats_.prefill_ms = now_ms() - t0;
+    stats_.prefill_tokens = n_tokens;
+    stats_.kv_pages_peak = kv_.pages_peak();
+    return true;
+}
+
+bool Qwen2Runner::decode(int32_t token, int pos, std::vector<float>* logits) {
+    const double t0 = now_ms();
+    if (!forward(token, pos, logits)) return false;
+    stats_.decode_ms += now_ms() - t0;
+    stats_.decode_tokens += 1;
+    stats_.kv_pages_peak = kv_.pages_peak();
+    return true;
+}
+
+}  // namespace omni

@@ -1,0 +1,34 @@
+# Roadmap
+
+## v0.1 — 链路打通（当前）
+
+- [x] `.omniex` v1 格式与规范文档
+- [x] HF → INT4 转换（reference 后端零依赖；llama.cpp 后端走 GGUF 往返）
+- [x] core_engine：Q4_0 算子、分页 KV Cache、大核线程池、mmap 加载器、Qwen2 解码器
+- [x] Android：JNI + Kotlin BPE tokenizer + 极简 UI
+- [x] desktop_train：手写循环 + 自定义 Loss + 平滑度判据 + Colab notebook
+- [ ] 真机 benchmark 数字（需要你跑 `docs/benchmark.md` 的表）
+
+## v0.2 — 精度与通用性
+
+- [ ] IR：把固定拓扑换成可序列化的 OmniGraph（支持 Llama / Qwen2 / Phi）
+- [ ] per-channel scale + 混合精度层选择（attention 8-bit，FFN 4-bit）
+- [ ] tokenizer 移入 core_engine（C++ 侧 BPE，减少一次 JNI 跨界）
+- [ ] `verify_omniex --compare`：与 HF 原模型逐层 logits 对齐报告
+
+## v0.3 — 长上下文
+
+- [ ] KV 页淘汰（LRU + 注意力质量启发式）
+- [ ] 滑动窗口 / StreamingLLM sink tokens
+- [ ] 目标：8k 上下文常驻内存 < 120 MB
+
+## v0.4 — 训练/推理真正同构
+
+- [ ] in-place 训练：直接对 Q4 block 的 `d` 做可学习参数
+- [ ] `.omniex.train` sidecar（优化器状态 + LoRA）
+- [ ] 手机端增量合并 LoRA（不重转模型）
+
+## 待决定
+
+- INT4 之外的格式（Q4_K / IQ4_XS）要不要在第一版就支持？
+- 是否把 core_engine 做成可被其他语言 FFI 的 C ABI 库（cgo / dart:ffi）？

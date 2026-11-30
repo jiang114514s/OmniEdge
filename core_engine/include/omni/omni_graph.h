@@ -1,0 +1,98 @@
+// core_engine/include/omni/omni_graph.h
+// -----------------------------------------------------------------------------
+// Qwen2 单 token 解码执行器（v0.1：固定拓扑，不做通用 IR）。
+//
+// 为什么先固定拓扑：0.5B 的图非常稳定，写死拓扑可以让所有临时张量都来自 arena，
+// 热路径零分配；通用 IR 放到 v0.2（见 ARCHITECTURE.md 第 4 节）。
+//
+// 线程策略：
+//   * matmul 按输出行切分给线程池（隐藏维串行，保证累加顺序确定）；
+//   * attention 的 head 之间并行（每个 head 独立算 softmax + 加权和）。
+// -----------------------------------------------------------------------------
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "omni/omni_kv_cache.h"
+#include "omni/omni_loader.h"
+#include "omni/omni_thread_pool.h"
+
+namespace omni {
+
+struct RunStats {
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int prefill_tokens = 0;
+    int decode_tokens = 0;
+    int kv_pages_peak = 0;
+
+    double ttft_ms() const { return prefill_ms; }
+    double tok_per_sec() const {
+        return decode_ms > 0 ? decode_tokens * 1000.0 / decode_ms : 0.0;
+    }
+};
+
+class Qwen2Runner {
+public:
+    Qwen2Runner() = default;
+    ~Qwen2Runner() = default;
+
+    bool load(const std::string& path, int n_threads, int max_tokens, std::string* err);
+
+    // 一次性喂入 prompt 的全部 token，返回最后一个位置的 logits。
+    bool prefill(const int32_t* tokens, int n_tokens, std::vector<float>* logits);
+
+    // 增量解码一个 token（pos 为绝对位置），返回该位置 logits。
+    bool decode(int32_t token, int pos, std::vector<float>* logits);
+
+    void reset(int keep_prefix = 0) { kv_.reset(keep_prefix); }
+
+    int vocab_size() const { return vocab_size_; }
+    int n_threads() const { return pool_ ? pool_->size() : 1; }
+    const RunStats& stats() const { return stats_; }
+    const OmniFile& file() const { return file_; }
+    const ThreadPool& pool() const { return *pool_; }
+
+private:
+    bool ensure_tensor(const char* name, TensorView* out, std::string* err);
+    bool forward(int32_t token, int pos, std::vector<float>* logits);
+
+    float dot_row(const TensorView& w, int64_t row, int64_t cols, const float* x) const;
+    void matmul(const TensorView& w, const float* x, float* y, int64_t rows, int64_t cols) const;
+    void layer_forward(int layer, int pos);
+
+    OmniFile file_;
+    // 用 unique_ptr 而不是成员对象：ThreadPool 含 mutex/condvar，不可拷贝/移动，
+    // 成员对象无法在 load() 里"按参数重建"。
+    std::unique_ptr<ThreadPool> pool_;
+    KvCache kv_;
+    std::vector<std::unique_ptr<float[]>> buffers_;
+
+    int n_layer_ = 0, n_head_ = 0, n_kv_head_ = 0, head_dim_ = 0, hidden_ = 0;
+    int ffn_dim_ = 0, vocab_size_ = 0, max_tokens_ = 0;
+    float rope_theta_ = 1000000.0f;
+
+    std::vector<TensorView> layer_w_;      // 每层 10 个张量，顺序见 layer_forward
+    TensorView emb_, out_norm_, out_w_;
+
+    // 激活缓冲（全部在 init 时一次性分配，热路径零 malloc）
+    float* x_ = nullptr;
+    float* xn_ = nullptr;
+    float* q_ = nullptr;
+    float* k_ = nullptr;
+    float* v_ = nullptr;
+    float* attn_ = nullptr;
+    float* proj_ = nullptr;
+    float* gate_ = nullptr;
+    float* up_ = nullptr;
+    float* ffn_ = nullptr;
+    float* logits_ = nullptr;
+    float* scores_ = nullptr;
+
+    RunStats stats_;
+};
+
+}  // namespace omni

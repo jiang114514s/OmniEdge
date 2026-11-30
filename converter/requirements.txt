@@ -1,0 +1,6 @@
+# 转换器依赖（最小集合，CPU 即可）
+numpy>=1.24
+safetensors>=0.4.0
+huggingface_hub>=0.23.0
+# 仅当模型是老的 pytorch_model.bin 格式时需要：
+# torch>=2.1

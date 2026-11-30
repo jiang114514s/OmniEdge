@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安装最小依赖
+        run: pip install numpy
+      - name: 生成迷你模型 + 转换 + 校验
+        run: |
+          python converter/tests/make_tiny_model.py
+          python converter/convert.py --model converter/tests/tiny_qwen \
+            --out models/tiny.omniex --backend reference
+          python converter/verify_omniex.py models/tiny.omniex --check-sha
+      - name: 训练侧读取
+        run: python desktop_train/omniex_io.py models/tiny.omniex
+      - name: 调度器与平滑度判据
+        run: python desktop_train/loss_scheduler.py
+
+  cpp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建 core_engine
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine
+          cmake --build build -j
+      - name: 单元测试（Q4 量化/点积/线程池/KV 分页）
+        run: ./build/test_ops

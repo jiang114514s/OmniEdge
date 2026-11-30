@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.ipynb_checkpoints/
+
+# 模型与产物（体积大，不入库）
+models/
+*.omniex
+*.omniex.json
+*.gguf
+*.safetensors
+runs/
+outputs/
+*.png
+!docs/assets/*.png
+
+# Android / Gradle
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/local.properties
+android_app/.cxx/
+*.apk
+*.aab
+*.hprof
+
+# C++ 构建
+build/
+cmake-build-*/
+*.o
+*.so
+*.a
+
+# 编辑器
+.idea/
+.vscode/
+.DS_Store
