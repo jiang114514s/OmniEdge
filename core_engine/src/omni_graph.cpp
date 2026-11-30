@@ -13,6 +13,8 @@ namespace {
 constexpr int kAttnQ = 0, kAttnK = 1, kAttnV = 2, kAttnO = 3;
 constexpr int kAttnNorm = 4, kFfnNorm = 5, kFfnGate = 6, kFfnUp = 7, kFfnDown = 8;
 constexpr int kLayerTensors = 9;
+constexpr int kBiasQ = 0, kBiasK = 1, kBiasV = 2;
+constexpr int kLayerBiases = 3;
 
 double now_ms() {
     using clock = std::chrono::steady_clock;
@@ -56,6 +58,18 @@ bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
             const std::string name = "blk." + std::to_string(l) + "." + kNames[t];
             TensorView& slot = layer_w_[static_cast<size_t>(l) * kLayerTensors + t];
             if (!ensure_tensor(name.c_str(), &slot, err)) return false;
+        }
+    }
+
+    // bias 是可选的：Qwen2 的 q/k/v 有 bias，Llama 没有。
+    // 缺了它不会崩，但注意力会整体偏移 —— 表现是"输出像另一种语言"，非常难查。
+    layer_b_.assign(static_cast<size_t>(n_layer_) * kLayerBiases, TensorView{});
+    static const char* kBiasNames[kLayerBiases] = {"attn_q.bias", "attn_k.bias", "attn_v.bias"};
+    for (int l = 0; l < n_layer_; ++l) {
+        for (int t = 0; t < kLayerBiases; ++t) {
+            const std::string name = "blk." + std::to_string(l) + "." + kBiasNames[t];
+            const TensorView* found = file_.find(name);
+            if (found) layer_b_[static_cast<size_t>(l) * kLayerBiases + t] = *found;
         }
     }
     ffn_dim_ = static_cast<int>(layer_w_[kFfnGate].n_elem / static_cast<uint64_t>(hidden_));
@@ -135,10 +149,18 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
     // ---- 1. Attention 前 norm
     rms_norm(x_, static_cast<const float*>(L[kAttnNorm].data), xn_, hidden_, 1e-6f);
 
-    // ---- 2. QKV 投影
+    // ---- 2. QKV 投影（+ 可选 bias）
     matmul(L[kAttnQ], xn_, q_, n_head_ * head_dim_, hidden_);
     matmul(L[kAttnK], xn_, k_, n_kv_head_ * head_dim_, hidden_);
     matmul(L[kAttnV], xn_, v_, n_kv_head_ * head_dim_, hidden_);
+    {
+        const TensorView* bq = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasQ];
+        const TensorView* bk = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasK];
+        const TensorView* bv = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasV];
+        if (bq->data) vec_add(q_, static_cast<const float*>(bq->data), bq->n_elem);
+        if (bk->data) vec_add(k_, static_cast<const float*>(bk->data), bk->n_elem);
+        if (bv->data) vec_add(v_, static_cast<const float*>(bv->data), bv->n_elem);
+    }
 
     // ---- 3. RoPE（位置编码必须在写 KV 之前）
     rope_apply(q_, k_, n_head_, n_kv_head_, head_dim_, pos, rope_theta_);

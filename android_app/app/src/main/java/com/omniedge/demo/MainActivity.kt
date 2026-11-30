@@ -102,6 +102,8 @@ class MainActivity : AppCompatActivity() {
         runBtn.isEnabled = false
         output.text = ""
         status.text = "生成中…"
+        // 每次 RUN 都当独立请求：清空 KV 页（多轮对话请用 resetContext(keepPrefixTokens)）
+        eng.resetContext(0)
 
         thread(name = "omni-gen") {
             val t0 = System.currentTimeMillis()

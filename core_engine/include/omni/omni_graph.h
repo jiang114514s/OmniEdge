@@ -75,7 +75,8 @@ private:
     int ffn_dim_ = 0, vocab_size_ = 0, max_tokens_ = 0;
     float rope_theta_ = 1000000.0f;
 
-    std::vector<TensorView> layer_w_;      // 每层 10 个张量，顺序见 layer_forward
+    std::vector<TensorView> layer_w_;      // 每层 kLayerTensors 个张量，顺序见 layer_forward
+    std::vector<TensorView> layer_b_;      // 可选的 q/k/v bias（Qwen2 有，Llama 没有）
     TensorView emb_, out_norm_, out_w_;
 
     // 激活缓冲（全部在 init 时一次性分配，热路径零 malloc）

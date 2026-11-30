@@ -34,17 +34,21 @@ def rms_norm(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
 
 
 def rope(vec: np.ndarray, n_head: int, head_dim: int, pos: int, theta: float) -> np.ndarray:
-    """与 omni_ops.cpp:rope_apply 一致：相邻两维 (2i, 2i+1) 成对旋转。"""
+    """与 omni_ops.cpp:rope_apply 一致：rotate_half（NeoX 风格），第 i 维与 i+half 配对。
+
+    注意不是"相邻两维成对"（GPT-J 风格）。写错时 logits 看起来仍然合理，
+    但整句输出是乱码 —— 只有真跑一段文本才能发现。
+    """
     out = vec.reshape(n_head, head_dim).copy()
     half = head_dim // 2
     idx = np.arange(half, dtype=np.float64)
     freq = 1.0 / np.power(theta, (2.0 * idx) / head_dim)
     ang = pos * freq
     c, s = np.cos(ang), np.sin(ang)
-    x0 = out[:, 0::2].copy()
-    x1 = out[:, 1::2].copy()
-    out[:, 0::2] = x0 * c - x1 * s
-    out[:, 1::2] = x0 * s + x1 * c
+    x0 = out[:, :half].copy()
+    x1 = out[:, half:].copy()
+    out[:, :half] = x0 * c - x1 * s
+    out[:, half:] = x0 * s + x1 * c
     return out.reshape(-1)
 
 
@@ -78,6 +82,11 @@ def forward(w: Dict[str, np.ndarray], meta: Dict, tokens: List[int]) -> np.ndarr
             q = (w[p + "attn_q.weight"] @ xn).astype(np.float32)
             k = (w[p + "attn_k.weight"] @ xn).astype(np.float32)
             v = (w[p + "attn_v.weight"] @ xn).astype(np.float32)
+            # Qwen2 的 q/k/v 带 bias（Llama 不带）；缺了它输出会退化成乱码
+            for tag, vec in (("attn_q.bias", q), ("attn_k.bias", k), ("attn_v.bias", v)):
+                b = w.get(p + tag)
+                if b is not None:
+                    vec += b
             q = rope(q, n_head, hd, pos, theta)
             k = rope(k, n_kv, hd, pos, theta)
 

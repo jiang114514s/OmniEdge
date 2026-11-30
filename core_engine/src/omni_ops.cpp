@@ -5,6 +5,14 @@
 #include <cstdio>
 #include <cstring>
 
+// ---------------------------------------------------------------------------
+// SIMD 分支：x86 用 AVX2（本机实测路径），ARM 的 NEON 留在 v0.4。
+// 判据很简单：编译时定义了 __AVX2__ 就走向量路径，否则退回标量（结果一致，只是慢）。
+// ---------------------------------------------------------------------------
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace omni {
 namespace {
 
@@ -85,7 +93,60 @@ void dequantize_row_q8_0(const block_q8_0* src, float* dst, int64_t n) {
 // ---------------------------------------------------------------------------
 // 点积：dequant 后立即乘加，避免中间 buffer（寄存器内完成）。
 // ---------------------------------------------------------------------------
+#if defined(__AVX2__)
+// AVX2 版 Q4_0 点积：一次处理 32 个权重（1 个 block）。
+// 关键是把"解包半字节 -> 减 8 -> 转 float -> 乘加"全部放进寄存器，避免中间数组。
+// 数值语义与标量版一致：仍按 block 顺序累加，只是 block 内用 8 路并行。
+static float vec_dot_q4_0_avx2(const block_q4_0* w, const float* x, int64_t n) {
+    const int64_t nb = n / kQK;
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(w[i].d);
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w[i].qs));
+        const __m256i bytes = _mm256_cvtepu8_epi16(raw);            // 16 个 u16
+        const __m256i lo16 = _mm256_and_si256(bytes, _mm256_set1_epi16(0x0F));
+        const __m256i hi16 = _mm256_srli_epi16(bytes, 4);
+
+        auto widen = [](__m256i v, int half) {
+            __m128i part = half == 0 ? _mm256_castsi256_si128(v)
+                                     : _mm256_extracti128_si256(v, 1);
+            return _mm256_cvtepi16_epi32(part);                     // 8 个 i32
+        };
+
+        const __m256i eight = _mm256_set1_epi32(8);
+        __m256 sum = _mm256_setzero_ps();
+
+        // lo 半字节 -> x[0..15]
+        for (int half = 0; half < 2; ++half) {
+            const __m256i q = _mm256_sub_epi32(widen(lo16, half), eight);
+            const __m256 f = _mm256_cvtepi32_ps(q);
+            const __m256 xv = _mm256_loadu_ps(x + i * kQK + half * 8);
+            sum = _mm256_fmadd_ps(f, xv, sum);
+        }
+        // hi 半字节 -> x[16..31]
+        for (int half = 0; half < 2; ++half) {
+            const __m256i q = _mm256_sub_epi32(widen(hi16, half), eight);
+            const __m256 f = _mm256_cvtepi32_ps(q);
+            const __m256 xv = _mm256_loadu_ps(x + i * kQK + 16 + half * 8);
+            sum = _mm256_fmadd_ps(f, xv, sum);
+        }
+        acc = _mm256_fmadd_ps(sum, _mm256_set1_ps(d), acc);
+    }
+
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo);
+}
+#endif
+
 float vec_dot_q4_0(const block_q4_0* w, const float* x, int64_t n) {
+#if defined(__AVX2__)
+    return vec_dot_q4_0_avx2(w, x, n);
+#else
     const int64_t nb = n / kQK;
     float sum = 0.0f;
     for (int64_t i = 0; i < nb; ++i) {
@@ -106,6 +167,7 @@ float vec_dot_q4_0(const block_q4_0* w, const float* x, int64_t n) {
         sum += acc;
     }
     return sum;
+#endif
 }
 
 float vec_dot_q8_0(const block_q8_0* w, const float* x, int64_t n) {
@@ -139,27 +201,32 @@ void rms_norm(const float* x, const float* weight, float* out, int64_t n, float 
 
 void rope_apply(float* q, float* k, int64_t n_head, int64_t n_kv_head,
                 int64_t head_dim, int pos, float theta) {
-    // 交替式 RoPE（Qwen2 使用 rotate_half：相邻两维成对旋转的等价写法）
+    // Qwen2 / Llama 用的是 **rotate_half（NeoX 风格）**：第 i 维与第 i+head_dim/2 维配对旋转，
+    // 不是"相邻两维成对"（那是 GPT-J 风格）。
+    // 这里踩过一个很难查的坑：写成 GPT-J 风格时，前几个 token 的 logits 仍然"看起来正常"，
+    // 但整句输出会退化成乱码 —— 而 C++ 与 numpy 参考实现同时错，parity 测试照样通过。
+    // 教训：parity 只能证明"两边一致"，不能证明"语义正确"；真实文本输出必须单独验。
+    const int64_t half = head_dim / 2;
     for (int64_t h = 0; h < n_head; ++h) {
         float* v = q + h * head_dim;
-        for (int64_t i = 0; i < head_dim / 2; ++i) {
+        for (int64_t i = 0; i < half; ++i) {
             const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
             const float ang = static_cast<float>(pos) * freq;
             const float c = std::cos(ang), s = std::sin(ang);
-            const float x0 = v[2 * i], x1 = v[2 * i + 1];
-            v[2 * i]     = x0 * c - x1 * s;
-            v[2 * i + 1] = x0 * s + x1 * c;
+            const float x0 = v[i], x1 = v[i + half];
+            v[i]        = x0 * c - x1 * s;
+            v[i + half] = x0 * s + x1 * c;
         }
     }
     for (int64_t h = 0; h < n_kv_head; ++h) {
         float* v = k + h * head_dim;
-        for (int64_t i = 0; i < head_dim / 2; ++i) {
+        for (int64_t i = 0; i < half; ++i) {
             const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
             const float ang = static_cast<float>(pos) * freq;
             const float c = std::cos(ang), s = std::sin(ang);
-            const float x0 = v[2 * i], x1 = v[2 * i + 1];
-            v[2 * i]     = x0 * c - x1 * s;
-            v[2 * i + 1] = x0 * s + x1 * c;
+            const float x0 = v[i], x1 = v[i + half];
+            v[i]        = x0 * c - x1 * s;
+            v[i + half] = x0 * s + x1 * c;
         }
     }
 }

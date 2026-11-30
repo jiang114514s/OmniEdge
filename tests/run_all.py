@@ -381,6 +381,44 @@ def test_reference_forward_deterministic():
 
 
 @case
+def test_rope_matches_hf_rotate_half():
+    """用 HF 原始公式独立算一遍 rotate_half，和我们的实现逐元素比对。
+
+    为什么要有这个用例：RoPE 写成 GPT-J 风格（相邻两维配对）时，前几个 token 的 logits
+    依然"看起来正常"，只有整句生成才会退化成乱码；而 C++ 与 numpy 同时错时 parity 测试也不会报。
+    所以这里用**第三方公式**当裁判，而不是拿自己的另一份实现互相比。
+    """
+    import omni_ref
+
+    rng = np.random.default_rng(0)
+    n_head, dim, pos, theta = 3, 16, 7, 1e6
+    vec = rng.standard_normal(n_head * dim).astype(np.float32)
+
+    # HF 公式：freqs = 1/theta^(arange(0,d,2)/d)，cos/sin 各复制一份拼成 d 维
+    idx = np.arange(0, dim, 2, dtype=np.float64)
+    freqs = 1.0 / np.power(theta, idx / dim)
+    emb = np.outer(np.array([float(pos)]), freqs)[0]
+    cos = np.concatenate([np.cos(emb), np.cos(emb)]).astype(np.float32)
+    sin = np.concatenate([np.sin(emb), np.sin(emb)]).astype(np.float32)
+
+    x = vec.reshape(n_head, dim).copy()
+    half = dim // 2
+    rotate_half = np.concatenate([-x[:, half:], x[:, :half]], axis=1)
+    expect = x * cos[None, :] + rotate_half * sin[None, :]
+
+    got = omni_ref.rope(vec, n_head, dim, pos, theta).reshape(n_head, dim)
+    diff = float(np.abs(got - expect).max())
+    assert diff < 1e-5, "RoPE 与 HF rotate_half 公式不一致（max diff=%.3e）" % diff
+
+    # 反例保护：如果实现退化成 GPT-J 的"相邻两维配对"，应该对不上
+    xj = x.reshape(n_head, half, 2)
+    c2, s2 = np.cos(emb)[None, :, None], np.sin(emb)[None, :, None]
+    gj = np.stack([xj[:, :, 0] * c2[:, :, 0] - xj[:, :, 1] * s2[:, :, 0],
+                   xj[:, :, 0] * s2[:, :, 0] + xj[:, :, 1] * c2[:, :, 0]], axis=2).reshape(n_head, dim)
+    assert float(np.abs(got - gj).max()) > 1e-3, "两种 RoPE 风格居然重合了，用例失去意义"
+
+
+@case
 def test_cpp_parity_if_binary_present():
     candidates = [
         ROOT / "build" / "test_forward",

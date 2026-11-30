@@ -80,6 +80,11 @@ QWEN2_MAP = [
     ("lm_head.weight", "output.weight", "lm_head"),
 ]
 LAYER_MAP = [
+    # Qwen2 的 q/k/v 投影是带 bias 的（config 里没有 attention_bias 字段，但权重里有）。
+    # 早先漏掉 bias，模型照样能跑、logits 也"看起来正常"，但整句输出是乱码 —— 真实文本验证才抓得到。
+    ("self_attn.q_proj.bias", "attn_q.bias", "attn_q"),
+    ("self_attn.k_proj.bias", "attn_k.bias", "attn_k"),
+    ("self_attn.v_proj.bias", "attn_v.bias", "attn_v"),
     ("self_attn.q_proj.weight", "attn_q.weight", "attn_q"),
     ("self_attn.k_proj.weight", "attn_k.weight", "attn_k"),
     ("self_attn.v_proj.weight", "attn_v.weight", "attn_v"),
@@ -354,7 +359,9 @@ def write_omniex(
     with open(tmp, "wb") as f:
         f.seek(data_offset)
         for idx, (name, role, arr) in enumerate(items):
-            dtype = pick_dtype(role, meta["quant"]["default"], meta["quant"]["embed"])
+            # 1D 的 bias 一律 fp32：体积极小（每层 3×896 floats），但省掉它会让注意力整体偏移
+            dtype = DT_F32 if name.endswith(".bias") else pick_dtype(
+                role, meta["quant"]["default"], meta["quant"]["embed"])
             payload, gsize = encode_tensor(arr, dtype)
             entry = TensorEntry(
                 name=name, dtype=dtype, role=ROLE[role],

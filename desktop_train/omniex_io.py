@@ -121,7 +121,9 @@ def as_2d(tensors: Dict[str, np.ndarray], meta: Dict) -> Dict[str, np.ndarray]:
     out: Dict[str, np.ndarray] = {}
     ffn_dim = None
     for k, v in tensors.items():
-        if k == "tok_embeddings.weight":
+        if k.endswith(".bias"):
+            out[k] = v.reshape(-1)          # q/k/v bias 是 1D，不能按权重维度 reshape
+        elif k == "tok_embeddings.weight":
             out[k] = v.reshape(vocab, hidden)
         elif k == "output.weight":
             out[k] = v.reshape(vocab, hidden)

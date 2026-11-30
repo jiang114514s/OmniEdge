@@ -10,8 +10,12 @@
 //   g++ -std=c++17 -O2 -ffp-contract=off -Icore_engine/include \
 //       tools/omni_cli.cpp core_engine/src/*.cpp -o omni_cli -lpthread
 // -----------------------------------------------------------------------------
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <random>
+#include <utility>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -93,6 +97,84 @@ int cmd_run(omni::Qwen2Runner& runner, const std::string& prompt, int max_tokens
     return 0;
 }
 
+// 打印 logits（与 core_engine/tests/test_forward.cpp 同样的格式，方便脚本比对）
+int cmd_logits(omni::Qwen2Runner& runner, const std::vector<int32_t>& tokens) {
+    std::vector<float> logits;
+    if (!runner.prefill(tokens.data(), static_cast<int>(tokens.size()), &logits)) {
+        std::fprintf(stderr, "prefill failed\n");
+        return 1;
+    }
+    std::printf("LOGITS %zu\n", logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) {
+        std::printf("%.6f", logits[i]);
+        std::printf(i + 1 == logits.size() ? "\n" : " ");
+    }
+    return 0;
+}
+
+// 从给定 token id 继续生成（供外部脚本做"真实文本"验证用）：
+//   omni_cli gen MODEL "1,2,3" max_tokens temperature
+// 输出形如：IDS <n>\n<id> <id> ...
+int cmd_gen(omni::Qwen2Runner& runner, const std::string& csv, int max_tokens, float temperature) {
+    std::vector<int32_t> ids;
+    size_t start = 0;
+    while (start < csv.size()) {
+        const size_t comma = csv.find(',', start);
+        const std::string piece = csv.substr(start, comma == std::string::npos ? std::string::npos
+                                                                             : comma - start);
+        if (!piece.empty()) ids.push_back(static_cast<int32_t>(std::atoi(piece.c_str())));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    if (ids.empty()) {
+        std::fprintf(stderr, "no token ids\n");
+        return 1;
+    }
+
+    std::vector<float> logits;
+    const double t0 = now_ms();
+    if (!runner.prefill(ids.data(), static_cast<int>(ids.size()), &logits)) return 1;
+    const double prefill_ms = now_ms() - t0;
+
+    std::mt19937 rng(12345);
+    std::vector<int> out;
+    int pos = static_cast<int>(ids.size());
+    for (int step = 0; step < max_tokens; ++step) {
+        int next = 0;
+        if (temperature <= 0.0f) {
+            for (int v = 1; v < runner.vocab_size(); ++v) if (logits[v] > logits[next]) next = v;
+        } else {
+            // 温度采样（只取 top-64 再按 softmax 抽样，够用且快）
+            std::vector<std::pair<float, int>> cand;
+            cand.reserve(runner.vocab_size());
+            float mx = logits[0];
+            for (int v = 1; v < runner.vocab_size(); ++v) mx = std::max(mx, logits[v]);
+            for (int v = 0; v < runner.vocab_size(); ++v) {
+                cand.emplace_back(std::exp((logits[v] - mx) / temperature), v);
+            }
+            const size_t k = std::min<size_t>(64, cand.size());
+            std::partial_sort(cand.begin(), cand.begin() + k, cand.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            double sum = 0.0;
+            for (size_t i = 0; i < k; ++i) sum += cand[i].first;
+            std::uniform_real_distribution<double> dist(0.0, sum);
+            double r = dist(rng);
+            next = cand[0].second;
+            for (size_t i = 0; i < k; ++i) {
+                r -= cand[i].first;
+                if (r <= 0.0) { next = cand[i].second; break; }
+            }
+        }
+        out.push_back(next);
+        if (!runner.decode(next, pos++, &logits)) break;
+    }
+
+    std::printf("IDS %zu\n", out.size());
+    for (size_t i = 0; i < out.size(); ++i) std::printf("%d%c", out[i], i + 1 == out.size() ? '\n' : ' ');
+    std::fprintf(stderr, "[cli] prefill=%.1f ms  gen=%zu tok\n", prefill_ms, out.size());
+    return 0;
+}
+
 int cmd_bench(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens) {
     std::vector<int32_t> ids(static_cast<size_t>(prefill_tokens));
     for (int i = 0; i < prefill_tokens; ++i) ids[static_cast<size_t>(i)] = (i * 7) % runner.vocab_size();
@@ -123,9 +205,10 @@ int cmd_bench(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens) 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 3) {
-        std::printf("usage:\n  omni_cli info  MODEL.omniex\n"
-                    "  omni_cli run   MODEL.omniex \"text\" [max_tokens]\n"
-                    "  omni_cli bench MODEL.omniex [prefill] [decode]\n");
+        std::printf("usage:\n  omni_cli info   MODEL.omniex\n"
+                    "  omni_cli run    MODEL.omniex \"text\" [max_tokens]\n"
+                    "  omni_cli bench  MODEL.omniex [prefill] [decode]\n"
+                    "  omni_cli logits MODEL.omniex [token_id ...]\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -143,6 +226,18 @@ int main(int argc, char** argv) {
         const std::string prompt = argc > 3 ? argv[3] : "hello";
         const int max_tokens = argc > 4 ? std::atoi(argv[4]) : 32;
         return cmd_run(runner, prompt, max_tokens);
+    }
+    if (cmd == "logits") {
+        std::vector<int32_t> toks;
+        for (int i = 3; i < argc; ++i) toks.push_back(static_cast<int32_t>(std::atoi(argv[i])));
+        if (toks.empty()) toks = {1, 2, 3};
+        return cmd_logits(runner, toks);
+    }
+    if (cmd == "gen") {
+        const std::string csv = argc > 3 ? argv[3] : "1,2,3";
+        const int max_tokens = argc > 4 ? std::atoi(argv[4]) : 16;
+        const float temp = argc > 5 ? static_cast<float>(std::atof(argv[5])) : 0.0f;
+        return cmd_gen(runner, csv, max_tokens, temp);
     }
     if (cmd == "bench") {
         const int pre = argc > 3 ? std::atoi(argv[3]) : 32;

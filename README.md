@@ -206,7 +206,9 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | Warmup+Cosine | 峰值 2.00e-04，末端 1.00e-05（5%），warmup 段严格单调升 |
 | 真实训练（torch, CPU） | 240 步 loss 4.9077→2.1892，单调 94.1%，尖峰 0，R² 0.9641 |
 | C++ 单元测试（zig 交叉编译） | **11/11 通过**（量化/点积/线程池/KV 分页/Arena 对齐） |
-| C++ ↔ numpy 前向对齐 | `max |diff| = 5.1e-07`（同一份 tiny.omniex、同一串 token，128 个 logits） |
+| C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
+| **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
+| 真实模型桌面速度 | 640 ms/token（1.6 tok/s @ 4 线程，**标量内核**；SIMD 是 v0.3 第一优先级） |
 
 | 图 | 内容 |
 |---|---|

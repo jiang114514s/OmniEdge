@@ -1,0 +1,13 @@
+# 统一换行，避免 Windows 提交把整个仓库变成 CRLF
+* text=auto eol=lf
+
+# 二进制资产
+*.png binary
+*.omniex binary
+*.safetensors binary
+*.gguf binary
+*.apk binary
+*.so binary
+
+# 脚本保持 LF（否则在 Linux/Android 上跑不起来）
+*.sh text eol=lf

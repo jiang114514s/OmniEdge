@@ -33,9 +33,30 @@ struct Session {
     int max_ctx = 2048;
     int vocab = 0;
     int pos = 0;                       // 下一个要写入的绝对位置
+    int eos_id = -1;                   // 从 META 里解析出来的 eos（不同模型不同，不能写死）
     std::vector<float> logits;
     std::mt19937 rng{20250101u};
 };
+
+// 极简 JSON 取值：只找 "eos_token_id": 12345 这种数字字段。
+// 不引第三方 JSON 库是刻意的：JNI 层多一个依赖就多一份崩溃面。
+int parse_eos_from_meta(const char* meta, size_t n) {
+    if (!meta || n == 0) return -1;
+    const std::string s(meta, meta + n);
+    const std::string key = "\"eos_token_id\"";
+    size_t p = s.find(key);
+    while (p != std::string::npos) {
+        size_t q = s.find_first_of("0123456789", p);
+        if (q == std::string::npos) return -1;
+        // 只接受紧跟在冒号后的数字（避免误抓别的字段）
+        const size_t colon = s.find(':', p);
+        if (colon != std::string::npos && q > colon && q - colon < 8) {
+            return std::atoi(s.c_str() + q);
+        }
+        p = s.find(key, p + 1);
+    }
+    return -1;
+}
 
 Session* as_session(jlong handle) { return reinterpret_cast<Session*>(handle); }
 
@@ -113,6 +134,8 @@ Java_com_omniedge_demo_OmniEngine_nativeLoad(JNIEnv* env, jobject /*thiz*/,
     }
     s->vocab = s->runner.vocab_size();
     s->logits.resize(static_cast<size_t>(s->vocab));
+    s->eos_id = parse_eos_from_meta(s->runner.file().meta_json(),
+                                    static_cast<size_t>(s->runner.file().meta_size()));
     __android_log_print(ANDROID_LOG_INFO, "Omni",
                         "loaded: threads=%d big_cores=%zu mmap=%zu MB kv_pages_peak_alloc=%d",
                         s->runner.n_threads(), s->runner.pool().topology().big_cores.size(),
@@ -153,8 +176,8 @@ Java_com_omniedge_demo_OmniEngine_nativeGenerate(JNIEnv* env, jobject /*thiz*/, 
         env->CallVoidMethod(sink, on_token, static_cast<jint>(next));
         if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
 
-        // qwen2.5 的 eos 是 151645（im_end 是 151645 同族）；这里只做通用终止
-        if (next == 151645 || next == 151643) break;
+        // 终止条件用 META 里的 eos（Qwen2.5 = 151645）；解析不到时退化为 Qwen 的默认值
+        if (next == (s->eos_id >= 0 ? s->eos_id : 151645)) break;
 
         if (!s->runner.decode(next, s->pos, &s->logits)) break;
         s->pos += 1;

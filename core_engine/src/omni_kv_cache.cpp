@@ -10,24 +10,27 @@ void KvCache::init(int n_layer, int n_kv_head, int head_dim, int max_tokens) {
     n_kv_head_ = n_kv_head;
     head_dim_ = head_dim;
     max_tokens_ = max_tokens;
+    // 注意：n_pages_total_ 是"每层的页数"。页池总量必须是 层数 × 每层页数，
+    // 否则第一层把页吃光后，后面 23 层全部 alloc 失败（表现为"推理只有第一层有 KV"）。
     n_pages_total_ = (max_tokens + kPageTokens - 1) / kPageTokens + 1;
+    const int total_pages = n_pages_total_ * n_layer_;
 
     // 一次性把页池分配好（避免 decode 时 malloc 抖动）。
     page_pool_.clear();
     free_list_.clear();
-    page_pool_.reserve(n_pages_total_);
+    page_pool_.reserve(static_cast<size_t>(total_pages));
     // 每页容量 = PAGE_TOKENS × (n_kv_head × head_dim)。
     // 这里踩过一个真实的踩踏式 bug：只按 head_dim 分配、却按 n_kv_head*head_dim 写，
     // 越界 8 个 float 把堆写花，症状是"跑到后面某次 malloc 直接挂住"。
     const size_t per_token = static_cast<size_t>(head_dim_) * static_cast<size_t>(n_kv_head_);
-    for (int i = 0; i < n_pages_total_; ++i) {
+    for (int i = 0; i < total_pages; ++i) {
         auto pg = std::unique_ptr<Page>(new Page());
         pg->k.assign(static_cast<size_t>(kPageTokens) * per_token, 0.0f);
         pg->v.assign(static_cast<size_t>(kPageTokens) * per_token, 0.0f);
         page_pool_.push_back(std::move(pg));
         free_list_.push_back(page_pool_.back().get());
     }
-    free_pages_ = n_pages_total_;
+    free_pages_ = total_pages;
     peak_pages_ = 0;
     filled_tokens_ = 0;
     table_.assign(static_cast<size_t>(n_layer_),
@@ -39,7 +42,7 @@ KvCache::Page* KvCache::alloc_page() {
     Page* pg = free_list_.back();
     free_list_.pop_back();
     --free_pages_;
-    const int used = n_pages_total_ - free_pages_;
+    const int used = static_cast<int>(page_pool_.size()) - free_pages_;
     if (used > peak_pages_) peak_pages_ = used;
     return pg;
 }
@@ -104,7 +107,7 @@ void KvCache::reset(int keep_prefix) {
 }
 
 size_t KvCache::bytes() const {
-    return static_cast<size_t>(n_pages_total_) * 2 * kPageTokens * head_dim_ *
+    return page_pool_.size() * 2u * static_cast<size_t>(kPageTokens) * static_cast<size_t>(head_dim_) *
            static_cast<size_t>(n_kv_head_) * sizeof(float);
 }
 

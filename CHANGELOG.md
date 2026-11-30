@@ -2,6 +2,33 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.3.0] - 2025-12-01
+
+主题：**真实 Qwen2.5-0.5B 跑通了，而且说人话。**
+
+### Added
+
+- `tools/bpe.py`：纯 Python byte-level BPE（读 tokenizer.json，与 Kotlin 侧同一算法），
+  用于在没有 transformers / 没有 Android 的机器上验证分词与真实文本输出。
+- `tools/chat_demo.py`：套 Qwen2.5 chat 模板 → C++ 引擎生成 → 解回文本。
+  **实测输出**：`Mmap是一种内存映射技术，它允许程序在程序的执行过程中，将一个程序的内存空间与`
+- `omni_cli gen`：按给定 token id 续写（temperature=0 为 greedy），供脚本做真实文本回归。
+- `scripts/verify_real_model.py`：真实模型一键验证（结构校验 → bench → 跨语言比对）。
+- `docs/real-model.md`：完整实测记录（环境 / 转换 / 生成样例 / 性能 / 两个 bug 的复盘）。
+- `models/README.md`：权重获取方式（含 `hf-mirror.com` 镜像路径）。
+- `tests/run_all.py` 新增 `test_rope_matches_hf_rotate_half`：用 HF 的 rotate_half 公式当裁判。
+
+### Fixed（两个只有"真跑文本"才会暴露的 bug）
+
+- **RoPE 用错风格**：写成了 GPT-J 的"相邻两维配对"，Qwen2/Llama 要的是 rotate_half
+  （第 i 维配 `i + head_dim/2`）。症状：logits 正常、C++ 与 numpy 的 parity 也通过（两边错得一样），
+  但整句输出是乱码。
+- **漏掉 q/k/v bias**：Qwen2 的 q/k/v 投影带 bias（Llama 不带），转换器早期把它算作"未映射张量"跳过。
+  症状：输出变成"另一种语言的乱码"，更隐蔽。现在 bias 以 fp32 存进 `.omniex`。
+- `kv_cache`：页池按"层数 × 每层页数"分配（之前只分配了每层的量，第一层就把页吃光）。
+- `omniex_io.as_2d`：bias 张量按 1D 处理（之前按权重维度 reshape 会崩）。
+- `omni_jni.cpp`：eos 从 META 解析，不再写死 151645；每次 RUN 前重置 KV 页。
+
 ## [0.2.3] - 2025-12-01
 
 ### Added

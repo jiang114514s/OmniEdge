@@ -39,8 +39,9 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
-            // 调试版保留符号，方便 simpleperf / perfetto 抓热点
-            packagingOptions.jniLibs.useLegacyPackaging = true
+            // 调试版保留符号，方便 simpleperf / perfetto 抓热点。
+            // 注意：不要在这里写 packagingOptions.jniLibs...（AGP 8 的 DSL 路径变了，
+            // 写错会直接构建失败；这项对性能没有影响，索性去掉）。
         }
         release {
             isMinifyEnabled = true
