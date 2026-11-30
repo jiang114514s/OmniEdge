@@ -102,12 +102,39 @@ RoPE、注意力、GQA、SwiGLU、tied embedding）都对上了。
 | 线程 | tok/s |
 |---:|---:|
 | 1 | 3.75 |
-| 2 | — |
+| 2 | 2.76（旧版标量，仅作参考） |
 | 4 | 5.43 |
 
 4 线程只有 1.45× 加速，说明已经接近内存带宽上限（每 token 要读 0.36 GB 权重）。
-继续加线程在 0.5B 上不会有大收益 —— 真正的下一步是 **prefill 批量化**（现在 prefill 也是
-一个 token 一个 token 过，32 token 的 prefill 要 20 秒）和 4-bit 存储层的更紧凑布局。
+
+### 3.2 批量 prefill（v0.6）：32 token 从 20.8 s 降到 3.3 s
+
+原来 prefill 是一个 token 一个 token 过：**每个 token 都把 0.36 GB 权重读一遍**。
+改成一次算 T 个 token（权重按行解包一次，服务 T 个 token）：
+
+```json
+{"prefill_tokens": 32, "prefill_ms": 3315.08, "decode_tokens": 16, "decode_ms": 3273.53,
+ "tok_per_sec": 4.89, "threads": 4}
+```
+
+| 版本 | prefill 32 token | 折合 |
+|---|---:|---:|
+| 逐 token + AVX2 | 20784 ms | 650 ms/token |
+| 逐 token（v6 bench） | 20784 ms | 650 ms/token |
+| 批量（T=32，**但 dot 还是标量**） | 14198 ms | 444 ms/token |
+| 批量 + AVX2 的 `dot_f32` | **3315 ms** | **104 ms/token** |
+
+注意中间那行：只做批量化、内层仍用标量点积时，只快了 1.5×；
+直到把 `dot_f32` 也换成 AVX2，才拿到 6.3×。**批量化省的是权重带宽，SIMD 省的是算力，两者缺一不可。**
+
+数值一致性（同一份权重、token = 1,2,3，逐 token vs 批量）：
+
+```
+max|diff| = 7.600e-05   mean = 1.142e-05
+argmax 一致，top-5 完全一致 [2, 4, 45899, 16, 31]
+```
+
+差 7.6e-05 来自累加顺序（批量版在 `dot_f32` 里按 8 路并行归约），属于预期。
 
 ## 4. 跨语言对齐（修完之后重测）
 

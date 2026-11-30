@@ -95,6 +95,21 @@ struct block_q8_0 {
 - **累加顺序**：所有点积按 32 元素块顺序累加到 fp32 累加器，禁止 FMA 重排（`-ffp-contract=off`）。
   这是“训练与推理数值一致”的前提，见 `ARCHITECTURE.md` 第 4 节。
 
+## 4.1 1D 张量（bias / norm）的约定
+
+v1 的张量目录没有 rank 字段（见 §3），读方按 `n_elem` 与 `role` 推断形状：
+
+| 名字模式 | 形状 | dtype | 说明 |
+|---|---|---|---|
+| `blk.N.attn_q.weight` | `(n_head*head_dim, hidden)` | q4_0/q8_0 | 行主序 |
+| `blk.N.attn_q.bias` | `(n_head*head_dim,)` | **f32** | Qwen2 有、Llama 没有；缺失时按 0 处理 |
+| `blk.N.attn_k.bias` / `attn_v.bias` | `(n_kv_head*head_dim,)` | **f32** | GQA 下比 q 短 |
+| `blk.N.*_norm.weight` | `(hidden,)` | f32 | RMSNorm |
+| `tok_embeddings.weight` | `(vocab, hidden)` | q8_0（默认） | tied 时同时充当输出层 |
+
+**为什么 bias 一律 fp32**：每层只有 3×896 个 float（≈10 KB），量化收益可忽略，
+但漏掉它会让注意力整体偏移 —— 实测表现是"输出变成另一种语言的乱码"，极难排查。
+
 ## 5. META JSON 字段（约定，非强制）
 
 ```json
@@ -109,6 +124,13 @@ struct block_q8_0 {
   "payload_sha256": "…"
 }
 ```
+
+## 5.1 版本演进记录
+
+| 版本 | 变更 | 兼容性 |
+|---|---|---|
+| v1 | 初始格式 | — |
+| v1（同版本内补充） | 增加 `attn_{q,k,v}.bias` 作为**可选**张量 | 旧读取器忽略未知张量即可；加载器缺它按 0 处理 |
 
 ## 6. 向前兼容规则
 

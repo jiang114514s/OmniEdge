@@ -44,6 +44,11 @@ endif()
 if(OMNI_BUILD_TESTS)
   add_executable(test_ops tests/test_ops.cpp)
   target_link_libraries(test_ops PRIVATE omni_engine)
+
+  # 批量 prefill 与逐 token 解码的一致性（需要模型文件，CI 里用 tiny 模型跑）
+  add_executable(test_prefill_parity tests/test_prefill_parity.cpp)
+  target_link_libraries(test_prefill_parity PRIVATE omni_engine)
+
   enable_testing()
   add_test(NAME omni_ops COMMAND test_ops)
 endif()

@@ -2,6 +2,30 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.6.0] - 2025-12-01
+
+主题：**批量 prefill，32 token 从 20.8 s → 3.3 s（6.3×）。**
+
+### Added
+
+- `Qwen2Runner::prefill` 改为分块批量前向（`batch_cap = 64`）：
+  一次算 T 个 token，权重按行解包一次后服务 T 个 token，权重带宽直接除以 T。
+- `matmul_batch`：行并行 + 行内"解包一次、跑 T 个 token"。
+- `dot_f32` 增加 AVX2（批量路径的内层循环必须向量化，否则批量化白做）。
+- `layer_forward_batch`：批量 RMSNorm / QKV / RoPE / 因果注意力 / FFN。
+
+### 实测（真实 Qwen2.5-0.5B，4 线程）
+
+| 版本 | prefill 32 token | 折合 |
+|---|---:|---:|
+| 逐 token + AVX2 | 20784 ms | 650 ms/token |
+| 批量（内层仍标量） | 14198 ms | 444 ms/token |
+| 批量 + AVX2 dot | **3315 ms** | **104 ms/token** |
+
+decode 保持 4.9~5.4 tok/s（decode 天然是单 token，批量化对它无效）。
+
+数值一致性：逐 token vs 批量 `max|diff| = 7.6e-05`，argmax 与 top-5 完全一致。
+
 ## [0.5.0] - 2025-12-01
 
 主题：**把最大的那块矩阵乘也向量化，1.6 → 5.4 tok/s。**

@@ -64,6 +64,15 @@ private:
     void matmul(const TensorView& w, const float* x, float* y, int64_t rows, int64_t cols) const;
     void layer_forward(int layer, int pos);
 
+    // ---- 批量 prefill（v0.6）：一次算 T 个 token，权重只读一遍 ----
+    // 逐 token 的 forward 每步都要把 0.36 GB 权重读一遍；批量后同一份权重服务 T 个 token，
+    // 这是 prefill 慢 30 倍的根因，也是唯一能真正提速的方向。
+    void matmul_batch(const TensorView& w, const float* X, float* Y,
+                      int64_t T, int64_t rows, int64_t cols) const;
+    void layer_forward_batch(int layer, int base_pos, int T);
+    int batch_cap_ = 64;
+    std::vector<float> bx_, bxn_, bq_, bk_, bv_, battn_, bproj_, bg_, bu_, bffn_;
+
     OmniFile file_;
     // 用 unique_ptr 而不是成员对象：ThreadPool 含 mutex/condvar，不可拷贝/移动，
     // 成员对象无法在 load() 里"按参数重建"。

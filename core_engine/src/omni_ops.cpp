@@ -354,9 +354,27 @@ void softmax_inplace(float* x, int64_t n) {
 }
 
 float dot_f32(const float* a, const float* b, int64_t n) {
+#if defined(__AVX2__)
+    // 批量 prefill 的内层循环就走这里（权重行已解成 float），所以它必须是 SIMD 的。
+    // 只做标量版时，批量 prefill 反而比逐 token 慢 —— 因为丢掉了 Q4 kernel 的向量化。
+    __m256 acc = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    float s = _mm_cvtss_f32(lo);
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+#else
     float s = 0.0f;
     for (int64_t i = 0; i < n; ++i) s += a[i] * b[i];
     return s;
+#endif
 }
 
 void vec_scale(float* x, float s, int64_t n) {

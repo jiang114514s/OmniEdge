@@ -94,7 +94,95 @@ bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
     // 每个 head 独占一段 scores，避免 head 并行时踩同一块缓冲（数据竞争）
     buffers_.push_back(mk(static_cast<size_t>(max_tokens_) * static_cast<size_t>(n_head_)));
     scores_ = buffers_.back().get();
+
+    // 批量 prefill 用的大缓冲（按 batch_cap_ 个 token 预留）
+    const size_t cap = static_cast<size_t>(batch_cap_);
+    bx_.resize(cap * n_hidden);
+    bxn_.resize(cap * n_hidden);
+    bq_.resize(cap * n_q);
+    bk_.resize(cap * n_kv);
+    bv_.resize(cap * n_kv);
+    battn_.resize(cap * n_q);
+    bproj_.resize(cap * n_hidden);
+    bg_.resize(cap * n_ffn);
+    bu_.resize(cap * n_ffn);
+    bffn_.resize(cap * n_hidden);
     return true;
+}
+
+void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
+    const int64_t H = hidden_;
+    const int64_t Q = static_cast<int64_t>(n_head_) * head_dim_;
+    const int64_t KV = static_cast<int64_t>(n_kv_head_) * head_dim_;
+    const int64_t F = ffn_dim_;
+    TensorView* L = &layer_w_[static_cast<size_t>(layer) * kLayerTensors];
+
+    const TensorView* bq = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasQ];
+    const TensorView* bk = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasK];
+    const TensorView* bv = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasV];
+
+    // 1. 逐 token 的 RMSNorm（可批量，但这里 H 小、占比低，先保持简单）
+    for (int t = 0; t < T; ++t) {
+        rms_norm(bx_.data() + t * H, static_cast<const float*>(L[kAttnNorm].data),
+                 bxn_.data() + t * H, H, 1e-6f);
+    }
+
+    // 2. QKV 投影：一次读权重，服务 T 个 token
+    matmul_batch(L[kAttnQ], bxn_.data(), bq_.data(), T, Q, H);
+    matmul_batch(L[kAttnK], bxn_.data(), bk_.data(), T, KV, H);
+    matmul_batch(L[kAttnV], bxn_.data(), bv_.data(), T, KV, H);
+
+    // 3. bias + RoPE + 写 KV
+    for (int t = 0; t < T; ++t) {
+        float* q = bq_.data() + t * Q;
+        float* k = bk_.data() + t * KV;
+        float* v = bv_.data() + t * KV;
+        if (bq->data) vec_add(q, static_cast<const float*>(bq->data), Q);
+        if (bk->data) vec_add(k, static_cast<const float*>(bk->data), KV);
+        if (bv->data) vec_add(v, static_cast<const float*>(bv->data), KV);
+        rope_apply(q, k, n_head_, n_kv_head_, head_dim_, base_pos + t, rope_theta_);
+        kv_.write(layer, base_pos + t, k, v);
+    }
+
+    // 4. 因果注意力：第 t 个 token 只能看 0..base_pos+t
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+    float* attn = battn_.data();
+    for (int t = 0; t < T; ++t) {
+        const int upto = base_pos + t;
+        const int n_pos = upto + 1;
+        for (int h = 0; h < n_head_; ++h) {
+            const int kvh = (n_kv_head_ > 0) ? (h * n_kv_head_ / n_head_) : 0;
+            float* sc = scores_ + static_cast<size_t>(h) * static_cast<size_t>(max_tokens_);
+            const float* qh = bq_.data() + t * Q + static_cast<int64_t>(h) * head_dim_;
+            for (int p = 0; p <= upto; ++p) {
+                const float* kt = kv_.k_ptr(layer, p) + static_cast<size_t>(kvh) * head_dim_;
+                sc[p] = dot_f32(qh, kt, head_dim_) * scale;
+            }
+            softmax_inplace(sc, n_pos);
+            float* out = attn + t * Q + static_cast<int64_t>(h) * head_dim_;
+            for (int64_t d = 0; d < head_dim_; ++d) out[d] = 0.0f;
+            for (int p = 0; p <= upto; ++p) {
+                const float* vt = kv_.v_ptr(layer, p) + static_cast<size_t>(kvh) * head_dim_;
+                const float w = sc[p];
+                for (int64_t d = 0; d < head_dim_; ++d) out[d] += w * vt[d];
+            }
+        }
+    }
+
+    // 5. 输出投影 + 残差
+    matmul_batch(L[kAttnO], attn, bproj_.data(), T, H, Q);
+    for (int t = 0; t < T; ++t) vec_add(bx_.data() + t * H, bproj_.data() + t * H, H);
+
+    // 6. FFN
+    for (int t = 0; t < T; ++t) {
+        rms_norm(bx_.data() + t * H, static_cast<const float*>(L[kFfnNorm].data),
+                 bxn_.data() + t * H, H, 1e-6f);
+    }
+    matmul_batch(L[kFfnGate], bxn_.data(), bg_.data(), T, F, H);
+    matmul_batch(L[kFfnUp], bxn_.data(), bu_.data(), T, F, H);
+    for (int t = 0; t < T; ++t) swiglu(bg_.data() + t * F, bu_.data() + t * F, bg_.data() + t * F, F);
+    matmul_batch(L[kFfnDown], bg_.data(), bffn_.data(), T, H, F);
+    for (int t = 0; t < T; ++t) vec_add(bx_.data() + t * H, bffn_.data() + t * H, H);
 }
 
 bool Qwen2Runner::ensure_tensor(const char* name, TensorView* out, std::string* err) {
@@ -105,6 +193,47 @@ bool Qwen2Runner::ensure_tensor(const char* name, TensorView* out, std::string* 
     }
     *out = *t;
     return true;
+}
+
+// 把一行量化权重解成 float（供批量 matmul 复用：一次解包，服务 T 个 token）
+static void dequant_row_into(const TensorView& w, int64_t row, int64_t cols, float* out) {
+    switch (w.dtype) {
+        case DType::Q4_0: {
+            const auto* p = static_cast<const block_q4_0*>(w.data) + row * (cols / kQK);
+            dequantize_row_q4_0(p, out, cols);
+            break;
+        }
+        case DType::Q8_0: {
+            const auto* p = static_cast<const block_q8_0*>(w.data) + row * (cols / kQK);
+            dequantize_row_q8_0(p, out, cols);
+            break;
+        }
+        case DType::F16: {
+            const auto* p = static_cast<const uint16_t*>(w.data) + row * cols;
+            for (int64_t i = 0; i < cols; ++i) out[i] = fp16_to_fp32(p[i]);
+            break;
+        }
+        default: {
+            const auto* p = static_cast<const float*>(w.data) + row * cols;
+            std::memcpy(out, p, sizeof(float) * static_cast<size_t>(cols));
+            break;
+        }
+    }
+}
+
+void Qwen2Runner::matmul_batch(const TensorView& w, const float* X, float* Y,
+                               int64_t T, int64_t rows, int64_t cols) const {
+    const TensorView* wt = &w;
+    pool_->parallel_for(rows, [wt, X, Y, T, rows, cols](int64_t begin, int64_t end) {
+        // 每个线程一段行，段内复用同一块 rowbuf（只解包一次权重）
+        std::vector<float> rowbuf(static_cast<size_t>(cols));
+        for (int64_t r = begin; r < end; ++r) {
+            dequant_row_into(*wt, r, cols, rowbuf.data());
+            for (int64_t t = 0; t < T; ++t) {
+                Y[t * rows + r] = dot_f32(rowbuf.data(), X + t * cols, cols);
+            }
+        }
+    });
 }
 
 float Qwen2Runner::dot_row(const TensorView& w, int64_t row, int64_t cols,
@@ -245,9 +374,49 @@ bool Qwen2Runner::forward(int32_t token, int pos, std::vector<float>* logits) {
 
 bool Qwen2Runner::prefill(const int32_t* tokens, int n_tokens, std::vector<float>* logits) {
     const double t0 = now_ms();
-    for (int i = 0; i < n_tokens; ++i) {
-        if (!forward(tokens[i], i, logits)) return false;
+    if (n_tokens <= 0) return false;
+
+    // 按 batch_cap_ 分块跑：一次 T 个 token，权重只读一遍
+    int done = 0;
+    while (done < n_tokens) {
+        const int T = std::min(batch_cap_, n_tokens - done);
+        // 1. 词嵌入（逐 token 查表；q8/q4 都要反量化到 bx_）
+        for (int t = 0; t < T; ++t) {
+            const int32_t tok = tokens[done + t];
+            float* dst = bx_.data() + static_cast<size_t>(t) * hidden_;
+            if (emb_.dtype == DType::Q4_0) {
+                dequantize_row_q4_0(static_cast<const block_q4_0*>(emb_.data) +
+                                        static_cast<int64_t>(tok) * (hidden_ / kQK),
+                                    dst, hidden_);
+            } else if (emb_.dtype == DType::Q8_0) {
+                dequantize_row_q8_0(static_cast<const block_q8_0*>(emb_.data) +
+                                        static_cast<int64_t>(tok) * (hidden_ / kQK),
+                                    dst, hidden_);
+            } else if (emb_.dtype == DType::F16) {
+                const auto* p = static_cast<const uint16_t*>(emb_.data) +
+                                static_cast<int64_t>(tok) * hidden_;
+                for (int64_t i = 0; i < hidden_; ++i) dst[i] = fp16_to_fp32(p[i]);
+            } else {
+                const auto* p = static_cast<const float*>(emb_.data) +
+                                static_cast<int64_t>(tok) * hidden_;
+                std::memcpy(dst, p, sizeof(float) * static_cast<size_t>(hidden_));
+            }
+        }
+
+        for (int l = 0; l < n_layer_; ++l) {
+            file_.prefetch(layer_w_[static_cast<size_t>(l) * kLayerTensors + kAttnQ]);
+            layer_forward_batch(l, done, T);
+        }
+
+        // 2. 只有最后一个 token 需要 logits
+        const float* last = bx_.data() + static_cast<size_t>(T - 1) * hidden_;
+        rms_norm(last, static_cast<const float*>(out_norm_.data), xn_, hidden_, 1e-6f);
+        matmul(out_w_, xn_, logits_, vocab_size_, hidden_);
+        if (logits) logits->assign(logits_, logits_ + vocab_size_);
+
+        done += T;
     }
+
     stats_.prefill_ms = now_ms() - t0;
     stats_.prefill_tokens = n_tokens;
     stats_.kv_pages_peak = kv_.pages_peak();
