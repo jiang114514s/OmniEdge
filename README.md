@@ -208,7 +208,7 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | C++ 单元测试（zig 交叉编译） | **11/11 通过**（量化/点积/线程池/KV 分页/Arena 对齐） |
 | C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
 | **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
-| 真实模型桌面速度 | 640 ms/token（1.6 tok/s @ 4 线程，**标量内核**；SIMD 是 v0.3 第一优先级） |
+| 真实模型桌面速度 | **5.43 tok/s @ 4 线程**（标量 1.60 → AVX2 Q4+Q8 5.43，3.4×；见 `docs/real-model.md`） |
 
 | 图 | 内容 |
 |---|---|

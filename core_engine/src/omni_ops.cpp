@@ -99,38 +99,31 @@ void dequantize_row_q8_0(const block_q8_0* src, float* dst, int64_t n) {
 // 数值语义与标量版一致：仍按 block 顺序累加，只是 block 内用 8 路并行。
 static float vec_dot_q4_0_avx2(const block_q4_0* w, const float* x, int64_t n) {
     const int64_t nb = n / kQK;
+    const __m256i mask = _mm256_set1_epi32(0x0F);
+    const __m256i eight = _mm256_set1_epi32(8);
     __m256 acc = _mm256_setzero_ps();
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = fp16_to_fp32(w[i].d);
         const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w[i].qs));
-        const __m256i bytes = _mm256_cvtepu8_epi16(raw);            // 16 个 u16
-        const __m256i lo16 = _mm256_and_si256(bytes, _mm256_set1_epi16(0x0F));
-        const __m256i hi16 = _mm256_srli_epi16(bytes, 4);
+        // 直接零扩展成 4 组 int32：bytes[0..7] / bytes[8..15]，各取低/高半字节。
+        // 早先的写法先转 u16 再 extract+convert，多两条 shuffle，实测慢 30%。
+        const __m256i b0 = _mm256_cvtepu8_epi32(raw);
+        const __m256i b1 = _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8));
+        const __m256i lo0 = _mm256_and_si256(b0, mask);
+        const __m256i lo1 = _mm256_and_si256(b1, mask);
+        const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi32(b0, 4), mask);
+        const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi32(b1, 4), mask);
 
-        auto widen = [](__m256i v, int half) {
-            __m128i part = half == 0 ? _mm256_castsi256_si128(v)
-                                     : _mm256_extracti128_si256(v, 1);
-            return _mm256_cvtepi16_epi32(part);                     // 8 个 i32
-        };
-
-        const __m256i eight = _mm256_set1_epi32(8);
-        __m256 sum = _mm256_setzero_ps();
-
-        // lo 半字节 -> x[0..15]
-        for (int half = 0; half < 2; ++half) {
-            const __m256i q = _mm256_sub_epi32(widen(lo16, half), eight);
-            const __m256 f = _mm256_cvtepi32_ps(q);
-            const __m256 xv = _mm256_loadu_ps(x + i * kQK + half * 8);
-            sum = _mm256_fmadd_ps(f, xv, sum);
-        }
-        // hi 半字节 -> x[16..31]
-        for (int half = 0; half < 2; ++half) {
-            const __m256i q = _mm256_sub_epi32(widen(hi16, half), eight);
-            const __m256 f = _mm256_cvtepi32_ps(q);
-            const __m256 xv = _mm256_loadu_ps(x + i * kQK + 16 + half * 8);
-            sum = _mm256_fmadd_ps(f, xv, sum);
-        }
+        const float* xb = x + i * kQK;
+        __m256 sum = _mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_sub_epi32(lo0, eight)), _mm256_loadu_ps(xb));
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(lo1, eight)),
+                              _mm256_loadu_ps(xb + 8), sum);
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(hi0, eight)),
+                              _mm256_loadu_ps(xb + 16), sum);
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(hi1, eight)),
+                              _mm256_loadu_ps(xb + 24), sum);
         acc = _mm256_fmadd_ps(sum, _mm256_set1_ps(d), acc);
     }
 
@@ -170,7 +163,42 @@ float vec_dot_q4_0(const block_q4_0* w, const float* x, int64_t n) {
 #endif
 }
 
+#if defined(__AVX2__)
+// Q8_0 的 AVX2 点积。别小看它：tied embedding 时输出层就是 embed（q8_0），
+// 也就是每 token 都要做一次 151936×896 的 q8 点积 —— 实测它占总时间的近一半。
+static float vec_dot_q8_0_avx2(const block_q8_0* w, const float* x, int64_t n) {
+    const int64_t nb = n / kQK;
+    __m256 acc = _mm256_setzero_ps();
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(w[i].d);
+        const __m256i q0 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            reinterpret_cast<const __m128i*>(w[i].qs)));                 // q[0..7]
+        const __m256i q1 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            reinterpret_cast<const __m128i*>(w[i].qs + 8)));             // q[8..15]
+        const __m256i q2 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            reinterpret_cast<const __m128i*>(w[i].qs + 16)));            // q[16..23]
+        const __m256i q3 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            reinterpret_cast<const __m128i*>(w[i].qs + 24)));            // q[24..31]
+        const float* xb = x + i * kQK;
+        __m256 sum = _mm256_mul_ps(_mm256_cvtepi32_ps(q0), _mm256_loadu_ps(xb));
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1), _mm256_loadu_ps(xb + 8), sum);
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q2), _mm256_loadu_ps(xb + 16), sum);
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q3), _mm256_loadu_ps(xb + 24), sum);
+        acc = _mm256_fmadd_ps(sum, _mm256_set1_ps(d), acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo);
+}
+#endif
+
 float vec_dot_q8_0(const block_q8_0* w, const float* x, int64_t n) {
+#if defined(__AVX2__)
+    return vec_dot_q8_0_avx2(w, x, n);
+#else
     const int64_t nb = n / kQK;
     float sum = 0.0f;
     for (int64_t i = 0; i < nb; ++i) {
@@ -182,6 +210,7 @@ float vec_dot_q8_0(const block_q8_0* w, const float* x, int64_t n) {
         sum += acc * d;
     }
     return sum;
+#endif
 }
 
 #if defined(__AVX2__)
