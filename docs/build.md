@@ -78,3 +78,26 @@ mean |diff|       = 2.700e-07
 ```
 
 这个量级就是"同一套浮点语义"该有的样子（fp32 累加顺序一致 → 只剩最后几位舍入差异）。
+## 桌面命令行：不装 Android / 不装 Python 也能跑推理
+
+`tools/omni_cli.cpp` 只依赖 core_engine，用来验证"这份 .omniex 到底能不能推"：
+
+```bash
+omni_cli info  models/tiny.omniex          # 结构 / 拓扑 / 线程数
+omni_cli run   models/tiny.omniex "hi" 8   # 字节级分词（冒烟），greedy 解码
+omni_cli bench models/tiny.omniex 32 64    # prefill 32 / decode 64，输出 JSON
+```
+
+本机实测（Windows x64 / zig 0.9.1 / 迷你模型 21 张量）：
+
+```
+file      : 0 MB (mmap)
+arch_id   : 1   layers=2  hidden=64  head_dim=16
+heads     : 4 q / 2 kv   vocab=128  rope_theta=1000000
+cores     : 4 total, 4 big [0,1,2,3]  max_freq=0 MHz     <- Windows 没有 cpufreq 节点，退化策略
+threads   : 4 (mapped: caller + 3 workers)
+{"prefill_tokens": 32, "prefill_ms": 19.28, "decode_tokens": 64, "decode_ms": 101.57, "tok_per_sec": 630.08, "threads": 4}
+```
+
+注意：**这是玩具模型的数字**（0.5M 参数），它的意义是证明"图能跑通、KV 页在增长、线程池在干活"，
+不是性能结论。真实 0.5B 的数字必须在手机上测（见 `docs/benchmark.md`）。

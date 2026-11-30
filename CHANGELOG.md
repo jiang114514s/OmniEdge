@@ -2,6 +2,15 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.2.2] - 2025-12-01
+
+### Added
+
+- `tools/omni_cli.cpp`：桌面命令行（`info` / `run` / `bench`），只依赖 core_engine。
+  本机实测：迷你模型 prefill 32 tok = 19.28 ms，decode 64 tok = 101.57 ms（630 tok/s）。
+  用途是"不装 Android、不装 Python 也能验证 .omniex 能不能推"。
+- `docs/build.md` 增加 CLI 章节与实测输出；`make cli` 目标。
+
 ## [0.2.1] - 2025-12-01
 
 主题：**第一次真正编译 + 运行 C++，然后修掉它暴露的四个 bug**。

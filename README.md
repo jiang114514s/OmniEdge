@@ -166,6 +166,18 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 [Omni] decode 3.9 tok/s
 ```
 
+### 2.5 桌面端先验一遍（不需要 Android）
+
+```bash
+g++ -std=c++17 -O2 -ffp-contract=off -Icore_engine/include \
+    tools/omni_cli.cpp core_engine/src/*.cpp -o build/omni_cli -lpthread
+./build/omni_cli info  models/tiny.omniex
+./build/omni_cli bench models/tiny.omniex 32 64
+```
+
+它会打印结构、线程绑定拓扑、prefill/decode 耗时。没有编译器时见 [`docs/build.md`](docs/build.md)
+（用 `ziglang` 这个 pip 包当 C++ 编译器，本项目的 C++ 单测就是这么跑通的）。
+
 ### 3. Colab 续训骨架
 
 上传 `desktop_train/` 到 Colab（或直接双击打开 `colab_train.ipynb`），Runtime 选 **CPU 即可**（0.5B + LoRA 在 T4 上更舒服）。

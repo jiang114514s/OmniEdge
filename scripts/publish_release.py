@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -46,22 +47,39 @@ def keep_file(p: Path) -> bool:
     return True
 
 
-def call(token: str, method: str, path: str, payload=None):
-    req = urllib.request.Request(
-        API + path,
-        data=json.dumps(payload).encode() if payload is not None else None,
-        method=method,
-        headers={"Authorization": "token " + token,
-                 "Accept": "application/vnd.github+json",
-                 "User-Agent": "OmniEdge-publisher",
-                 "Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=90) as r:
-            body = r.read()
-            return r.status, (json.loads(body) if body else {})
-    except urllib.error.HTTPError as e:
-        return e.code, {"error": e.read().decode("utf-8", "replace")}
+def call(token: str, method: str, path: str, payload=None, retries: int = 4):
+    """带重试的 API 调用。
+
+    真实遇到的坑：往 GitHub 传 blob 时偶发读超时（沙箱网络对大响应会卡住），
+    不重试就会"卡在半路"，看起来像脚本死掉。所以：30s 超时 + 4 次退避重试 + 逐次打印。
+    """
+    body = json.dumps(payload).encode() if payload is not None else None
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(
+            API + path,
+            data=body,
+            method=method,
+            headers={"Authorization": "token " + token,
+                     "Accept": "application/vnd.github+json",
+                     "User-Agent": "OmniEdge-publisher",
+                     "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")
+            if e.code < 500 and e.code != 429:
+                return e.code, {"error": detail}
+            last = "%s %s" % (e.code, detail[:120])
+        except Exception as e:                      # 超时 / 连接被重置
+            last = "%s: %s" % (type(e).__name__, str(e)[:120])
+        time.sleep(1.5 * (attempt + 1))
+        print("    retry %d/%d %s %s (%s)" % (attempt + 1, retries, method, path[:60], last),
+              flush=True)
+    return 0, {"error": last or "unknown"}
 
 
 def collect():
@@ -107,8 +125,9 @@ def main() -> int:
     parents = [ref["object"]["sha"]] if st == 200 and "object" in ref else []
 
     files = collect()
+    print("collect %d files" % len(files), flush=True)
     entries = []
-    for p in files:
+    for idx, p in enumerate(files):
         rel = p.relative_to(ROOT).as_posix()
         st, res = call(token, "POST", "/repos/%s/%s/git/blobs" % (owner, args.repo),
                        {"content": base64.b64encode(p.read_bytes()).decode(),
@@ -117,6 +136,8 @@ def main() -> int:
             print("blob 失败", rel, st, res, file=sys.stderr)
             return 1
         entries.append({"path": rel, "mode": "100644", "type": "blob", "sha": res["sha"]})
+        if (idx + 1) % 10 == 0:
+            print("  uploaded %d/%d" % (idx + 1, len(files)), flush=True)
 
     st, tree = call(token, "POST", "/repos/%s/%s/git/trees" % (owner, args.repo),
                     {"tree": entries})
