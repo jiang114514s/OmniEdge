@@ -216,7 +216,12 @@ int main(int argc, char** argv) {
 
     omni::Qwen2Runner runner;
     std::string err;
-    const int threads = 4;
+    // OMNI_THREADS 可覆盖线程数：用来分辨"算力不够"还是"调度开销太大"
+    int threads = 4;
+    if (const char* env = std::getenv("OMNI_THREADS")) {
+        const int v = std::atoi(env);
+        if (v > 0) threads = v;
+    }
     if (!runner.load(path, threads, 4096, &err)) {
         std::fprintf(stderr, "load failed: %s\n", err.c_str());
         return 1;

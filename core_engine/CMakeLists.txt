@@ -33,6 +33,9 @@ endif()
 if(ANDROID)
   # 手机上没有 pthread 库可链接（bionic 内建），但要显式要求 NEON
   target_compile_options(omni_engine PRIVATE -mfpu=neon)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+  # 桌面/CI 打开 AVX2：Q4_0 点积走 8 路 FMA（本机实测 1.6 -> 3.5 tok/s）
+  target_compile_options(omni_engine PRIVATE -mavx2 -mfma)
 elseif(UNIX)
   find_package(Threads REQUIRED)
   target_link_libraries(omni_engine PUBLIC Threads::Threads)

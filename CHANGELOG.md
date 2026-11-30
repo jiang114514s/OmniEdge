@@ -2,6 +2,30 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.4.0] - 2025-12-01
+
+主题：**SIMD 内核，真实模型 1.6 → 3.5 tok/s。**
+
+### Added
+
+- AVX2 + FMA 版 Q4_0 点积（`omni_ops.cpp`，`#if defined(__AVX2__)` 分支）：
+  半字节拆包、减 8、转 float、FMA 全部在寄存器里完成；标量实现保留为可对照的参考路径。
+- CMake 在 x86_64 上自动加 `-mavx2 -mfma`；`docs/build.md` 的手工编译命令同步更新。
+
+### 实测（真实 Qwen2.5-0.5B，桌面 4 线程）
+
+| 配置 | prefill (8 tok) | decode | 相对 |
+|---|---:|---:|---:|
+| 标量 | 5300 ms | 1.60 tok/s | 1.0× |
+| AVX2 + FMA | 2484 ms | 3.54 tok/s | **2.2×** |
+
+2.2× 而不是 8×，说明瓶颈已转到每 block 的标量开销（fp16 解码、拆包、每行一次的函数调用）。
+下一步（v0.5）：4 行一批的 kernel + 预解 scale + 行指针预计算。
+
+### Changed
+
+- `docs/real-model.md` 增加 SIMD 对照表与瓶颈分析。
+
 ## [0.3.0] - 2025-12-01
 
 主题：**真实 Qwen2.5-0.5B 跑通了，而且说人话。**

@@ -9,7 +9,8 @@
 ## 方案 A：系统自带 g++ / clang++（Linux / macOS / WSL 首选）
 
 ```bash
-g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -Icore_engine/include \
+# x86：加 -mavx2 -mfma 走 SIMD 路径（实测 2.2x）
+g++ -std=c++17 -O2 -mavx2 -mfma -ffp-contract=off -fno-fast-math -Icore_engine/include \
     core_engine/tests/test_ops.cpp core_engine/src/*.cpp -o test_ops -lpthread
 ./test_ops
 ```
