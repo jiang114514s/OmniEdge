@@ -3,7 +3,9 @@
 // 零依赖单元测试（不引 gtest，方便在 CI / 手机上直接跑）。
 //   g++ -std=c++17 -O2 -Iinclude tests/test_ops.cpp src/*.cpp -o test_ops -lpthread
 // -----------------------------------------------------------------------------
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>

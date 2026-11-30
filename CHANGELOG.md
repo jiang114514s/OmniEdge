@@ -2,6 +2,24 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.1.1] - 2025-12-01
+
+### Fixed
+
+- `converter/convert.py`：META 长度在回填 `payload_sha256` 后会变长，导致张量目录偏移被挤掉；
+  改为先用 64 位占位符固定长度（`--limit-layers` 冒烟路径也走同一逻辑）。
+- `converter/verify_omniex.py`：magic 比对只取了 7 字节（`OMNIEX\0\1` 的 `\0` 被当成不匹配）。
+- `core_engine`：`Qwen2Runner` 的 `ThreadPool` 改为 `unique_ptr`（含 mutex/condvar 的类不可移动）；
+  attention 的 scores 缓冲改为每 head 一段，消除 head 并行时的数据竞争。
+- `core_engine`：Windows 分支的 `PrefetchVirtualMemory` 换成空实现（跨 SDK/编译器声明不一致）。
+- `android_app`：Kotlin 侧增量 UTF-8 解码重写（原来会把 pending 缓冲重复解码）。
+
+### Added
+
+- `scripts/publish_release.py`：无 git 环境下的发布脚本（blob → tree → commit → tag → release）。
+- `desktop_train/data/sft.sample.jsonl`：可直接跑通的示例数据。
+- `omniex_io.as_2d()`：把扁平张量还原成 HF 形状，避免 `load_state_dict` 静默丢权重。
+
 ## [0.1.0] - 2025-12-01
 
 第一个可运行的骨架版本：**HF → .omniex(INT4) → Android 纯 CPU 推理 → Colab 续训** 全链路打通。

@@ -197,13 +197,10 @@ const TensorView* OmniFile::find(const std::string& name) const {
 
 void OmniFile::prefetch(const TensorView& t) const {
 #if defined(_WIN32)
-    if (map_) {
-        // Windows 下用 PrefetchVirtualMemory（Win8+）效果等价于 MADV_WILLNEED
-        WIN32_MEMORY_RANGE_ENTRY range;
-        range.VirtualAddress = const_cast<void*>(t.data);
-        range.NumberOfBytes = static_cast<SIZE_T>(t.nbytes);
-        PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
-    }
+    // Windows 桌面端只用于调试/对照，这里不做预取：
+    // PrefetchVirtualMemory 需要 Win8+ 且各 SDK 声明不一致，跨编译器容易踩坑。
+    // 真机路径（Android）走下面的 madvise，是必须的。
+    (void)t;
 #else
     if (map_ && t.nbytes > 0) {
         ::madvise(const_cast<void*>(t.data), static_cast<size_t>(t.nbytes), MADV_WILLNEED);

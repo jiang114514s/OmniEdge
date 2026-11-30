@@ -619,8 +619,6 @@ def collect_items(model_dir: Path, cfg: ModelConfig, cfg_limit: int = 0
         if cfg.tie_word_embeddings and role == "lm_head":
             skipped += 1
             continue
-        if cfg_limit and role not in ("embed", "output_norm") and ".blk." not in dst:
-            pass
         if cfg_limit:
             parts = dst.split(".")
             if len(parts) >= 3 and parts[0] == "blk" and int(parts[1]) >= cfg_limit:
