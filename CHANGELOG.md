@@ -2,6 +2,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.6.1] - 2025-12-01
+
+### Added
+
+- `core_engine/tests/test_prefill_parity.cpp`：批量 prefill 与逐 token 解码的 logits 一致性回归
+  （迷你模型实测 `max|diff| = 8.9e-08`，argmax 一致）。CI 的 cpp job 会跑它。
+- CI cpp job 增加 python 步骤（生成迷你模型 → 转换 → 跑 parity）。
+
+### Docs
+
+- `converter/OMNIEX_SPEC.md` 增加 §4.1「1D 张量约定」：bias 的形状 / dtype / 缺失语义，
+  以及"为什么 bias 一律 fp32"（漏掉它会让输出变成"另一种语言的乱码"）。
+
 ## [0.6.0] - 2025-12-01
 
 主题：**批量 prefill，32 token 从 20.8 s → 3.3 s（6.3×）。**

@@ -29,12 +29,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
       - name: 构建 core_engine + 测试
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine
           cmake --build build -j
       - name: 单元测试（Q4 量化/点积/线程池/KV 分页）
         run: ./build/test_ops
+      - name: 批量 prefill 与逐 token 的一致性
+        run: |
+          python converter/tests/make_tiny_model.py
+          python converter/convert.py --model converter/tests/tiny_qwen \
+            --out models/tiny.omniex --backend reference
+          ./build/test_prefill_parity models/tiny.omniex 1 2 3
 
   jni-hostcheck:
     # 没有 NDK 也能查 JNI 签名错误：用最小桩头文件编译
