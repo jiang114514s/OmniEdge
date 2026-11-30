@@ -2,6 +2,30 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.2.1] - 2025-12-01
+
+主题：**第一次真正编译 + 运行 C++，然后修掉它暴露的四个 bug**。
+
+### Fixed（全是"看代码看不出来、跑起来才炸"的那种）
+
+- **线程池死锁**：`seen_generation_` 是共享成员，两个 worker 同时醒来时第二个会误判
+  "这一代已经有人跑过"而回去睡觉，`pending_` 永远减不到 0。改成每个 worker 各自持有
+  `seen`（并且按引用捕获进 wait 谓词），并把完成计数限制在"当前代"内。
+  修前：`ThreadPool(3)` 第一次 `parallel_for` 就挂死。
+- **KV Cache 堆越界**：页缓冲按 `head_dim` 分配，却按 `n_kv_head * head_dim` 写入，
+  多写 8 个 float 把堆写花；症状是后面某次 `malloc` 直接卡住（伪装成"随机死锁"）。
+- **Arena 对齐错误**：只对齐了 offset，没对齐绝对地址，`alloc(200, 128)` 返回 64 对齐指针。
+- **Q4_0 误差测试写错**：按教科书取 `|d|/2` 当上界。真实语义是 `q ∈ [-8,7]`，
+  负半轴只覆盖到 `0.875*amax`，最大误差是 `|d|`，且负尾会被裁剪（正弦数据实测 ~11%）。
+
+### Added
+
+- `docs/build.md`：没有 cmake / 没有 MSVC 时怎么编译（ziglang 包 + 两个真实踩坑：非 ASCII 路径、PowerShell 通配符）。
+- `core_engine/tests/test_forward.cpp` 实际跑通：C++ vs numpy 参考实现
+  `max |diff| = 5.127e-07`，`docs/parity.md` 记录了实测数字。
+- `OMNI_TP_DEBUG` 编译开关：打印每次派发/唤醒时序（这次就是靠它定位到共享 generation 的问题）。
+- `test_ops` 输出改为无缓冲 + 每步 flush：进程被 kill 也能看到走到了哪一步。
+
 ## [0.2.0] - 2025-12-01
 
 主题：**从"能跑"到"能证明"**。这一版没加新功能，全是把已有实现变成可执行断言。

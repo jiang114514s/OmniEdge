@@ -60,23 +60,22 @@ bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
     }
     ffn_dim_ = static_cast<int>(layer_w_[kFfnGate].n_elem / static_cast<uint64_t>(hidden_));
 
-    // 一次性分配激活缓冲
-    const size_t h = static_cast<size_t>(hidden_);
-    const size_t q = static_cast<size_t>(n_head_) * head_dim_;
-    const size_t kv = static_cast<size_t>(n_kv_head_) * head_dim_;
-    const size_t f = static_cast<size_t>(ffn_dim_);
+    // 一次性分配激活缓冲（注意别和上面 OmniHeader& h 重名 —— 交叉编译时踩过）
+    const size_t n_hidden = static_cast<size_t>(hidden_);
+    const size_t n_q = static_cast<size_t>(n_head_) * head_dim_;
+    const size_t n_kv = static_cast<size_t>(n_kv_head_) * head_dim_;
+    const size_t n_ffn = static_cast<size_t>(ffn_dim_);
     auto mk = [](size_t n) { return std::unique_ptr<float[]>(new float[n]); };
-    buffers_.push_back(mk(h));       // x_
-    x_ = buffers_.back().get();
-    buffers_.push_back(mk(h)); xn_ = buffers_.back().get();
-    buffers_.push_back(mk(q)); q_ = buffers_.back().get();
-    buffers_.push_back(mk(kv)); k_ = buffers_.back().get();
-    buffers_.push_back(mk(kv)); v_ = buffers_.back().get();
-    buffers_.push_back(mk(q)); attn_ = buffers_.back().get();
-    buffers_.push_back(mk(h)); proj_ = buffers_.back().get();
-    buffers_.push_back(mk(f)); gate_ = buffers_.back().get();
-    buffers_.push_back(mk(f)); up_ = buffers_.back().get();
-    buffers_.push_back(mk(h)); ffn_ = buffers_.back().get();
+    buffers_.push_back(mk(n_hidden)); x_ = buffers_.back().get();
+    buffers_.push_back(mk(n_hidden)); xn_ = buffers_.back().get();
+    buffers_.push_back(mk(n_q)); q_ = buffers_.back().get();
+    buffers_.push_back(mk(n_kv)); k_ = buffers_.back().get();
+    buffers_.push_back(mk(n_kv)); v_ = buffers_.back().get();
+    buffers_.push_back(mk(n_q)); attn_ = buffers_.back().get();
+    buffers_.push_back(mk(n_hidden)); proj_ = buffers_.back().get();
+    buffers_.push_back(mk(n_ffn)); gate_ = buffers_.back().get();
+    buffers_.push_back(mk(n_ffn)); up_ = buffers_.back().get();
+    buffers_.push_back(mk(n_hidden)); ffn_ = buffers_.back().get();
     buffers_.push_back(mk(static_cast<size_t>(vocab_size_))); logits_ = buffers_.back().get();
     // 每个 head 独占一段 scores，避免 head 并行时踩同一块缓冲（数据竞争）
     buffers_.push_back(mk(static_cast<size_t>(max_tokens_) * static_cast<size_t>(n_head_)));

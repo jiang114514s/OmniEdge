@@ -176,7 +176,11 @@ Notebook 会：加载同一份 `.omniex` → 反量化成 fp32 shadow → 注入
 ## 实测（不是估算，都在本机跑出来的）
 
 ```bash
-python tests/run_all.py          # 11/11 通过
+python tests/run_all.py            # Python 侧 11/11 通过
+python desktop_train/loss_scheduler.py
+# C++ 侧（任意 C++17 编译器，无 cmake 也行，见 docs/build.md）
+g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
+    core_engine/src/*.cpp -o test_ops -lpthread && ./test_ops
 ```
 
 | 检查项 | 实测结果 |
@@ -187,7 +191,8 @@ python tests/run_all.py          # 11/11 通过
 | 分页 KV vs 稠密参考 | 700 步写读一致，页数 = ⌈700/128⌉，前缀回收正确 |
 | Warmup+Cosine | 峰值 2.00e-04，末端 1.00e-05（5%），warmup 段严格单调升 |
 | 真实训练（torch, CPU） | 240 步 loss 4.9077→2.1892，单调 94.1%，尖峰 0，R² 0.9641 |
-| C++ ↔ numpy 前向对齐 | 代码就绪，等 CI 编译 `test_forward` 后逐位比对（本机无编译器） |
+| C++ 单元测试（zig 交叉编译） | **11/11 通过**（量化/点积/线程池/KV 分页/Arena 对齐） |
+| C++ ↔ numpy 前向对齐 | `max |diff| = 5.1e-07`（同一份 tiny.omniex、同一串 token，128 个 logits） |
 
 | 图 | 内容 |
 |---|---|
@@ -202,7 +207,7 @@ python tests/run_all.py          # 11/11 通过
 | 目录/文档/格式规范 | ✅ 完成（`converter/OMNIEX_SPEC.md` / `ARCHITECTURE.md` / `docs/parity.md`） |
 | `convert.py`（HF → .omniex） | ✅ 本机跑通（reference 后端；llama.cpp 走 GGUF 往返导入；MNN 产出对照） |
 | `verify_omniex.py` | ✅ 独立校验器 + 6 类篡改模糊测试 |
-| `core_engine` | ✅ 实现完成（Q4 算子 / 分页 KV / 大核线程池 / mmap loader / Qwen2 解码）⏳ 待 CI 编译验证 |
+| `core_engine` | ✅ 编译通过 + 11 项单测通过 + 跨语言 logits 对齐 5.1e-07（见 `docs/build.md`） |
 | Android JNI / Kotlin / Gradle | ✅ 骨架完成 ⏳ 待真机（需要你的设备） |
 | `desktop_train` 手写循环 | ✅ 本机 CPU 实跑通过（torch 2.15 CPU） |
 | 真机 benchmark 数字 | ⬜ 需要设备（`docs/benchmark.md` 空表已准备好） |

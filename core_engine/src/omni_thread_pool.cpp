@@ -2,6 +2,14 @@
 #include "omni/omni_thread_pool.h"
 
 #include <algorithm>
+#include <cstdio>
+
+// 用 -DOMNI_TP_DEBUG 编译可看到每次派发/唤醒的时序（排查死锁用，默认不输出）
+#ifdef OMNI_TP_DEBUG
+#define TP_LOG(...) do { std::fprintf(stderr, "[tp] " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
+#else
+#define TP_LOG(...) do { } while (0)
+#endif
 
 namespace omni {
 
@@ -51,14 +59,26 @@ void ThreadPool::run_segment(int index) {
 
 void ThreadPool::worker_loop(int index) {
     std::unique_lock<std::mutex> lk(mu_);
+    uint32_t seen = 0;                 // per-worker：这一代是不是已经跑过
     while (true) {
-        cv_start_.wait(lk, [this]() { return stop_ || generation_ != seen_generation_; });
+        // 必须按引用捕获 seen：按值捕获会在 lambda 构造时就定格，谓词永远看旧值（那就退化成永远唤醒/永不唤醒）
+        cv_start_.wait(lk, [this, &seen]() { return stop_ || generation_ != seen; });
         if (stop_) return;
-        seen_generation_ = generation_;
+        const uint32_t my_gen = generation_;
+        seen = my_gen;
+        TP_LOG("worker %d woke for gen %u", index, my_gen);
         lk.unlock();
         run_segment(index);
         lk.lock();
-        if (--pending_ <= 0) cv_done_.notify_one();
+        // 只有"当前代"的完成才计数。
+        // 反例（曾经把测试挂死的 bug）：worker 算完第 g 代时，主线程已经派发了第 g+1 代。
+        // 如果这时仍无条件 --pending_，一次计算会被记两次完成，主线程提前返回，
+        // 下一次 parallel_for 就会和还在跑的 segment 撞上，最终死等。
+        TP_LOG("worker %d finished gen %u (current %u, pending before dec %d)",
+               index, my_gen, generation_, pending_);
+        if (my_gen == generation_) {
+            if (--pending_ <= 0) cv_done_.notify_one();
+        }
     }
 }
 
@@ -80,11 +100,15 @@ void ThreadPool::parallel_for(int64_t total,
     }
     dispatch_.fetch_add(1, std::memory_order_relaxed);
     cv_start_.notify_all();
+    TP_LOG("dispatch total=%lld pending=%d gen=%u workers=%zu", (long long)total, pending_,
+           generation_, workers_.size());
 
     run_segment(0);                       // 调用线程处理第 0 段
+    TP_LOG("caller segment done, waiting pending=%d", pending_);
 
     std::unique_lock<std::mutex> lk(mu_);
     cv_done_.wait(lk, [this]() { return pending_ <= 0; });
+    TP_LOG("job %u complete", generation_);
 }
 
 }  // namespace omni

@@ -41,6 +41,22 @@ python tests/run_all.py -k parity     # 有 test_forward 二进制时才真正�
 
 没有 C++ 二进制时最后一项会**显式跳过并打印原因**，绝不静默通过 —— 静默跳过是这类测试最常见的腐烂方式。
 
+## 实测结果（zig 0.9.1 编译，Windows x64）
+
+```
+$ ./build/test_forward models/tiny.omniex 1 2 3
+LOGITS 128
+-0.071372 0.147685 0.169510 0.006338 ...
+
+max |cpp - numpy| = 5.127e-07
+mean |diff|       = 2.700e-07
+```
+
+这是"同一套浮点语义"该有的量级：累加顺序一致时，剩下的只有最后几位舍入差异（约 1 ulp）。
+如果这个数字变成 1e-3 量级，几乎必然是某个 block 的 scale 或 RoPE 频率算错了。
+
+编译方式见 `docs/build.md`（含没有 cmake 时怎么用 zig 编译，以及两个踩过的坑）。
+
 ## 常见漂移点（踩过的坑）
 
 | 现象 | 根因 | 定位方法 |

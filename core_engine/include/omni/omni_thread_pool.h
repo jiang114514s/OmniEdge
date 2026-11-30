@@ -54,7 +54,9 @@ private:
     int64_t job_total_ = 0;
     int pending_ = 0;
     uint32_t generation_ = 0;
-    uint32_t seen_generation_ = 0;
+    // 注意：不要把"已看到的代号"做成共享成员 —— 每个 worker 必须各自记住自己处理到哪一代，
+    // 否则第二个 worker 醒来时看到"别人已经更新过 seen"，就会误判无事可做而回去睡觉，
+    // 导致 pending_ 永远减不到 0（第一次交叉编译后就是被这个 bug 挂死的）。
     bool stop_ = false;
     std::atomic<uint64_t> dispatch_{0};
 };

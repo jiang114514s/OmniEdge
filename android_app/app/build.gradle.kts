@@ -13,8 +13,8 @@ android {
         applicationId = "com.omniedge.demo"
         minSdk = 26            // 26+ 才有稳定的 sched_setaffinity 与 mmap MAP_POPULATE
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.2.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
