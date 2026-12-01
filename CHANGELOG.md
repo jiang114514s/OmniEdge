@@ -2,6 +2,16 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.8.1] - 2026-12-01
+
+### Added
+
+- `scripts/publish_gitcode.py`：把仓库同步到 **GitCode**（api.gitcode.com v5）。
+  踩过的坑都写进代码注释：token 必须走 `?access_token=` 查询参数（Header 方式 401）、
+  空文件（`.gitkeep`）会被拒（"content must not be empty"，改传一个换行）、
+  批量推送会撞 429（带指数退避）、每个文件一个 commit（API 限制）。
+- README 增加 GitHub / GitCode 双仓镜像入口。
+
 ## [0.8.0] - 2026-12-01
 
 主题：**融合 kernel，把 prefill 再砍一半；同时统一测量口径。**

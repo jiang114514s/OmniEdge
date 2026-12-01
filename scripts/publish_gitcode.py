@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+把仓库同步到 GitCode（api.gitcode.com v5，Gitee 风格 API）。
+
+为什么单独写：GitCode 的 Contents API 一次只能提交一个文件，而且对空文件（.gitkeep）会报
+"content must not be empty"，还有 429 限流。这些坑都写在下面对应位置了。
+
+用法：
+    export GC_TOKEN=...           # GitCode 私人令牌（在 设置 → 访问令牌 里生成）
+    python scripts/publish_gitcode.py --owner jiang114 --repo OmniEdge \
+        --tag v0.8.0 --title "OmniEdge v0.8.0 — 12.8 tok/s" --notes-file CHANGELOG.md
+
+说明：
+  * 只上传有变化的文件（先 GET 拿远端内容做 sha256 比对），省时间也省限额；
+  * 每个文件一个 commit（API 限制），提交信息统一为 "chore: sync <path>"；
+  * --tag 会额外创建一个 tag + release（GitCode 支持 Gitee 风格的 /releases）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import publish_release as pub  # noqa: E402  复用它收集文件 / preflight
+
+API = "https://api.gitcode.com/api/v5"
+
+
+class Client:
+    def __init__(self, token: str):
+        self.token = token
+
+    def call(self, method: str, path: str, payload=None, retries: int = 4):
+        sep = "&" if "?" in path else "?"
+        url = API + path + sep + "access_token=" + urllib.parse.quote(self.token)
+        data = json.dumps(payload).encode() if payload is not None else None
+        last = ""
+        for attempt in range(retries):
+            req = urllib.request.Request(
+                url, data=data, method=method,
+                headers={"Content-Type": "application/json;charset=UTF-8",
+                         "User-Agent": "OmniEdge-publisher"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    body = r.read()
+                    return r.status, (json.loads(body) if body else {})
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")
+                if e.code == 429:                      # 限流：退避重试
+                    last = "429"
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                if e.code < 500:
+                    return e.code, {"error": detail[:200]}
+                last = detail[:120]
+            except Exception as exc:
+                last = str(exc)[:100]
+            time.sleep(2 * (attempt + 1))
+        return 0, {"error": last}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--owner", required=True)
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--branch", default="main")
+    ap.add_argument("--tag", default="")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--notes-file", default="CHANGELOG.md")
+    args = ap.parse_args()
+
+    token = os.environ.get("GC_TOKEN", "")
+    if not token:
+        print("缺少 GC_TOKEN", file=sys.stderr)
+        return 1
+    problems = pub.preflight()
+    if problems:
+        print("preflight 失败：", problems, file=sys.stderr)
+        return 1
+
+    cli = Client(token)
+    repo_path = "/repos/%s/%s" % (args.owner, args.repo)
+    changed = same = failed = 0
+
+    for p in pub.collect():
+        rel = p.relative_to(ROOT).as_posix()
+        raw = p.read_bytes()
+        st, cur = cli.call("GET", repo_path + "/contents/" + urllib.parse.quote(rel))
+        sha = None
+        if st == 200 and isinstance(cur, dict) and cur.get("content"):
+            if hashlib.sha256(base64.b64decode(cur["content"])).hexdigest() == hashlib.sha256(raw).hexdigest():
+                same += 1
+                continue
+            sha = cur.get("sha")
+        if not raw:
+            raw = b"\n"                              # GitCode 不接受空文件
+        payload = {"content": base64.b64encode(raw).decode(),
+                   "message": "chore: sync " + rel, "branch": args.branch}
+        if sha:
+            payload["sha"] = sha
+            st2, res = cli.call("PUT", repo_path + "/contents/" + urllib.parse.quote(rel), payload)
+        else:
+            st2, res = cli.call("POST", repo_path + "/contents/" + urllib.parse.quote(rel), payload)
+        if st2 in (200, 201):
+            changed += 1
+            print("  ~ " + rel, flush=True)
+        else:
+            failed += 1
+            print("  FAIL %s (%s) %s" % (rel, st2, str(res)[:120]), file=sys.stderr, flush=True)
+        time.sleep(1.0)
+
+    print("sync done: changed=%d unchanged=%d failed=%d" % (changed, same, failed))
+
+    if args.tag:
+        notes = ""
+        if args.notes_file and (ROOT / args.notes_file).exists():
+            text = (ROOT / args.notes_file).read_text(encoding="utf-8")
+            marker = "## [" + args.tag.lstrip("v") + "]"
+            idx = text.find(marker)
+            notes = text[idx:] if idx >= 0 else text
+        st, rel_res = cli.call("POST", repo_path + "/releases", {
+            "tag_name": args.tag, "name": args.title or args.tag,
+            "body": notes, "target_commitish": args.branch, "prerelease": False})
+        print("release:", st, str(rel_res)[:200])
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

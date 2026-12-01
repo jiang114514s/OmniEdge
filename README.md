@@ -1,6 +1,8 @@
 # OmniEdge
 
 > **一个端云一体的推理/训练底座。** 手机纯 CPU 跑 0.5B，笔记本没显卡也能续训，同一份权重、同一套算子、同一条 Loss 曲线。
+>
+> 仓库镜像：[GitHub](https://github.com/jiang114514s/OmniEdge) · [GitCode](https://gitcode.com/jiang114/OmniEdge)（同一 commit，国内直连）
 
 ---
 
