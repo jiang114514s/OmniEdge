@@ -2,6 +2,21 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.7.1] - 2026-12-01
+
+### Added
+
+- `omni_cli session MODEL prefix new`：验证 KV 前缀复用。桌面实测（真实 0.5B）：
+  冷启动 prefill 32 token = 1320.9 ms；保留前缀后只算新增 8 token = **382 ms**
+  （按 40 token 全量重算需 ~1650 ms，**4.3×**）。
+- `Qwen2Runner::prefill(..., start_pos)`：支持"前 start_pos 个位置的 KV 页已在缓存里"，
+  多轮对话只需计算新增部分。JNI 与 CLI 都已接上。
+
+### Docs
+
+- `docs/benchmark.md` §3.3 从"未验证"改为实测数据 + 解释（每 token 从 41.3 涨到 47.7 ms 是因为
+  注意力要扫更长的历史，但总时间只与新增 token 数成正比）。
+
 ## [0.7.0] - 2026-12-01
 
 主题：**把真机报告里的两条 Known issues 修掉：ARM NEON 内核 + 拓扑回归测试。**
