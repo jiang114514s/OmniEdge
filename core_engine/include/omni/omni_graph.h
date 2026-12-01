@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "omni/omni_accel.h"
+#include "omni/omni_hybrid.h"
 #include "omni/omni_kv_cache.h"
 #include "omni/omni_loader.h"
 #include "omni/omni_thread_pool.h"
@@ -53,6 +55,12 @@ public:
 
     void reset(int keep_prefix = 0) { kv_.reset(keep_prefix); }
 
+    // 启用 GPU 加速（Vulkan）：只把输出层这种大 GEMV 交给 GPU，其余留在 CPU。
+    // 零拷贝导入失败 / 设备不支持时返回 false，并且不影响后续 CPU 推理。
+    bool enable_gpu(AccelBackend* backend, std::string* err);
+    bool gpu_enabled() const { return hybrid_ && hybrid_->gpu_enabled(); }
+    const HybridExecutor::Stats* hybrid_stats() const { return hybrid_ ? &hybrid_->stats() : nullptr; }
+
     // prefill 的批大小：一次算多少个 token（权重读一遍服务它们）。
     // 越大越省带宽，但激活缓冲内存也越大（O(batch × ffn_dim)）。
     // 注意：缓冲区在 load() 时按 kBatchAlloc 一次性分配，set_batch_cap 只能在此范围内调，
@@ -85,6 +93,8 @@ private:
     void matmul_batch(const TensorView& w, const float* X, float* Y,
                       int64_t T, int64_t rows, int64_t cols) const;
     void layer_forward_batch(int layer, int base_pos, int T);
+    std::unique_ptr<HybridExecutor> hybrid_;
+    int out_w_handle_ = -1;
     bool verbose_ = true;
     int batch_cap_ = 32;      // 默认值；上限见 kBatchAlloc
     std::vector<float> bx_, bxn_, bq_, bk_, bv_, battn_, bproj_, bg_, bu_, bffn_;

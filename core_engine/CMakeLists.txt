@@ -10,6 +10,8 @@ endif()
 
 option(OMNI_BUILD_TESTS "构建 omni_engine 单元测试" ON)
 
+option(OMNI_ENABLE_VULKAN "启用 Vulkan 后端（需要 Vulkan SDK / NDK 头）" ON)
+
 add_library(omni_engine STATIC
   src/omni_ops.cpp
   src/omni_types.cpp
@@ -18,7 +20,23 @@ add_library(omni_engine STATIC
   src/omni_kv_cache.cpp
   src/omni_loader.cpp
   src/omni_graph.cpp
+  src/omni_accel.cpp
+  src/omni_hybrid.cpp
 )
+
+# Vulkan：找到就用真后端，找不到就不定义 OMNI_HAVE_VULKAN，
+# omni_vk.cpp 整份不编译，make_vulkan_backend() 返回 nullptr，上层自动退回 CPU。
+if(OMNI_ENABLE_VULKAN)
+  find_package(Vulkan QUIET)
+endif()
+if(Vulkan_FOUND)
+  message(STATUS "Vulkan found: ${Vulkan_LIBRARIES} -> 启用 GPU 后端")
+  target_sources(omni_engine PRIVATE src/omni_vk.cpp)
+  target_compile_definitions(omni_engine PUBLIC OMNI_HAVE_VULKAN=1)
+  target_link_libraries(omni_engine PUBLIC Vulkan::Vulkan)
+else()
+  message(STATUS "Vulkan not found -> 仅 CPU（GPU 路径编译为空实现）")
+endif()
 
 target_include_directories(omni_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -48,6 +66,10 @@ if(OMNI_BUILD_TESTS)
   # 批量 prefill 与逐 token 解码的一致性（需要模型文件，CI 里用 tiny 模型跑）
   add_executable(test_prefill_parity tests/test_prefill_parity.cpp)
   target_link_libraries(test_prefill_parity PRIVATE omni_engine)
+
+  # CPU/Vulkan 混合调度的分片逻辑 + mock 后端正确性（不需要 GPU）
+  add_executable(test_hybrid tests/test_hybrid.cpp)
+  target_link_libraries(test_hybrid PRIVATE omni_engine)
 
   enable_testing()
   add_test(NAME omni_ops COMMAND test_ops)

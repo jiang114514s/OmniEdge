@@ -200,6 +200,28 @@ void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
     for (int t = 0; t < T; ++t) vec_add(bx_.data() + t * H, bffn_.data() + t * H, H);
 }
 
+bool Qwen2Runner::enable_gpu(AccelBackend* backend, std::string* err) {
+    if (!backend) {
+        if (err) *err = "backend 为空";
+        return false;
+    }
+    if (!backend->info().external_host_memory) {
+        if (err) *err = "设备不支持 external memory host（零拷贝不可用），保持纯 CPU";
+        return false;
+    }
+    hybrid_ = std::make_unique<HybridExecutor>(pool_.get(), backend, 0.75);
+    const size_t bytes = out_w_.nbytes;
+    int handle = -1;
+    std::string why;
+    if (!backend->import_weights(out_w_.data, bytes, &handle, &why)) {
+        if (err) *err = "导入输出层权重失败：" + why;
+        hybrid_.reset();
+        return false;
+    }
+    out_w_handle_ = handle;
+    return true;
+}
+
 bool Qwen2Runner::ensure_tensor(const char* name, TensorView* out, std::string* err) {
     const TensorView* t = file_.find(name);
     if (!t) {
@@ -447,7 +469,14 @@ bool Qwen2Runner::forward(int32_t token, int pos, std::vector<float>* logits) {
     }
 
     rms_norm(x_, static_cast<const float*>(out_norm_.data), xn_, hidden_, 1e-6f);
-    matmul(out_w_, xn_, logits_, vocab_size_, hidden_);
+    // 输出层是最大的一次 GEMV（151936×896），有 GPU 就交给混合执行器：GPU 跑前 75% 行，
+    // CPU 线程池同时跑剩下的行，最后合并。没有 GPU 时退化为普通 matmul。
+    if (hybrid_ && out_w_handle_ >= 0) {
+        hybrid_->gemv(out_w_handle_, out_w_.data, out_w_.dtype, xn_, logits_,
+                      vocab_size_, hidden_);
+    } else {
+        matmul(out_w_, xn_, logits_, vocab_size_, hidden_);
+    }
     if (logits) logits->assign(logits_, logits_ + vocab_size_);
     return true;
 }

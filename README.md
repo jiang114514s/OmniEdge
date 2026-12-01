@@ -37,6 +37,19 @@
 
 ### 三大卖点
 
+#### 0. CPU + Vulkan 混合（v0.9 新增）
+
+![训练消融](docs/assets/training_ablation.png)
+
+- **大矩阵给 GPU，编排留 CPU**：输出层 151936×896 这种 GEMV 交给 Vulkan，RoPE/softmax/KV 留在 CPU。
+- **零拷贝**：`VK_EXT_external_memory_host` 把 mmap 的 `.omniex` 页直接导入 `VkBuffer`，权重一次都不搬。
+- **自动标定**：手机 GPU/CPU 吞吐比从 0.3 到 5 都有，固定切分会让弱 GPU 成为瓶颈
+  （mock 实测 12.6 → 9.9 tok/s）；标定后按实测吞吐分配行数。
+- **不卡壳**：无 Vulkan / 无 `.spv` / 不支持外部内存 → 自动纯 CPU；GPU 半路失败 → 一次回退并永久禁用，
+  结果与纯 CPU 逐元素一致（单测断言）。
+
+详见 [`docs/vulkan.md`](docs/vulkan.md)。
+
 #### 1. 极致极速 —— 多核 + mmap + KV Cache 三件套同时开
 
 - **大核绑定**：启动时读 `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`，把 worker 线程 `pthread_setaffinity_np` 钉到最高频核心上，避免调度器把矩阵乘丢到小核。
@@ -211,6 +224,8 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
 | **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
 | 真实模型桌面速度 | decode **12.8 tok/s**、prefill **39 ms/token**（32 token 1.25 s）@ 4 线程；同机标量基线 3.63 tok/s / 165 ms/token → **3.5× / 4.2×** |
+| CPU+Vulkan 混合（mock，自动标定） | decode **12.6 tok/s**（与纯 CPU 持平 → 调度零损耗）；GPU 真实数字待真机 |
+| 训练平滑度消融（240 步，15% 噪声） | 抖动 1.08e-02 → 8.65e-03 → **7.34e-03**；R² 0.9340 → 0.9365 → **0.9491** |
 | **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **3866 ms**（拓扑修复后，多线程从"完全失效"变为有效）；详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |
 
 | 图 | 内容 |

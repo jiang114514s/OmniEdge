@@ -2,6 +2,39 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.9.0] - 2026-12-01
+
+主题：**CPU + Vulkan 混合推理（零拷贝）+ 训练曲线消融。**
+
+### Added
+
+- `omni::AccelBackend` 抽象 + **Vulkan 后端**（`src/omni_vk.cpp`）：
+  - 用 `VK_EXT_external_memory_host` 把 mmap 的 `.omniex` 页直接导入 `VkBuffer`，**权重零拷贝**；
+  - 激活/输出用 host-visible 持久映射，结果不经过显存回读；
+  - compute shader：`shaders/q4_0_matvec.comp` / `q8_0_matvec.comp`（18/34 字节 block 的非对齐取数），
+    `shaders/build.sh` 用 glslangValidator 编 SPIR-V。
+- `omni::HybridExecutor`：GPU 异步提交 + CPU 线程池同时算另一段，最后合并；
+  `plan_split()` 纯函数决定切分；**自动标定** `calibrate()` 按实测吞吐算 share
+  （mock 实测：固定 0.75 会从 12.6 掉到 9.9 tok/s，标定后恢复 12.6）。
+- `make_mock_backend()`：无 GPU 机器上走完整调度语义（异步线程模拟 GPU），用于测试与演示。
+- `core_engine/tests/test_hybrid.cpp`：13 条断言（分片边界、mock 端到端一致、
+  GPU 失败自动回退、失败后永久退化）。
+- `docs/vulkan.md`：零拷贝原理、分工表、标定原因、三条"不卡壳"保证、已验证/未验证清单。
+- `docs/training.md` + `tools/make_assets.py` 新图：三线消融（裸 CE / +调度裁剪 / +KL 蒸馏）。
+
+### 实测
+
+| 场景 | 结果 |
+|---|---|
+| mock 混合（自动标定后） | decode 12.6 tok/s（与纯 CPU 持平，说明调度无损耗） |
+| mock 混合（固定 share=0.75） | 9.9 tok/s（反例：弱 GPU 上切太多反而慢） |
+| 训练消融 240 步 | relative_step 1.08e-02 → 8.65e-03 → **7.34e-03**；R² 0.9340 → 0.9365 → **0.9491** |
+
+### Fixed
+
+- `--selftest` 原来的对比不公平（同一条曲线自己跟自己比）。改成三跑消融，
+  并把"终点 loss 反而更高"这个事实写进文档（平滑是用收敛速度换的）。
+
 ## [0.8.1] - 2026-12-01
 
 ### Added

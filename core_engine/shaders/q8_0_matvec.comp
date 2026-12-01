@@ -1,0 +1,69 @@
+#version 450
+// Q8_0 GEMV：y[row] = W[row, cols] · x[cols]（34 字节 / 32 权重：fp16 d + 32 × int8）
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer WBuf { uint wraw[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+    int row_offset;
+    int dtype;
+} pc;
+
+uint load_u32(uint byte_off) {
+    uint idx = byte_off >> 2;
+    uint sh = (byte_off & 3u) * 8u;
+    if (sh == 0u) return wraw[idx];
+    return (wraw[idx] >> sh) | (wraw[idx + 1u] << (32u - sh));
+}
+
+float half_to_float(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 0x1Fu;
+    uint man = h & 0x3FFu;
+    uint f;
+    if (exp == 0u) {
+        if (man == 0u) { f = sign; }
+        else {
+            int e = -1; uint m = man;
+            do { e++; m <<= 1u; } while ((m & 0x400u) == 0u);
+            f = sign | (uint(127 - 15 - e) << 23u) | ((m & 0x3FFu) << 13u);
+        }
+    } else if (exp == 31u) {
+        f = sign | 0x7F800000u | (man << 13u);
+    } else {
+        f = sign | ((exp + 127u - 15u) << 23u) | (man << 13u);
+    }
+    return uintBitsToFloat(f);
+}
+
+float int8_to_float(uint v) {
+    int i = int(v & 0xFFu);
+    if (i >= 128) i -= 256;
+    return float(i);
+}
+
+void main() {
+    int row = pc.row_offset + int(gl_GlobalInvocationID.x);
+    if (row >= pc.rows) return;
+    int blocks = pc.cols / 32;
+    uint row_base = uint(row) * uint(blocks) * 34u;
+    float acc = 0.0;
+    for (int b = 0; b < blocks; ++b) {
+        uint off = row_base + uint(b) * 34u;
+        float d = half_to_float(load_u32(off) & 0xFFFFu);
+        float sub = 0.0;
+        for (int j = 0; j < 8; ++j) {
+            uint packed = load_u32(off + 2u + uint(j) * 4u);
+            sub += int8_to_float(packed & 0xFFu)          * x[b * 32 + j * 4 + 0];
+            sub += int8_to_float((packed >> 8u) & 0xFFu)  * x[b * 32 + j * 4 + 1];
+            sub += int8_to_float((packed >> 16u) & 0xFFu) * x[b * 32 + j * 4 + 2];
+            sub += int8_to_float((packed >> 24u) & 0xFFu) * x[b * 32 + j * 4 + 3];
+        }
+        acc += sub * d;
+    }
+    y[row] = acc;
+}

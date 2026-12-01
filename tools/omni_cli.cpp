@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <utility>
 #include <cstdlib>
@@ -21,9 +22,14 @@
 #include <string>
 #include <vector>
 
+#include "omni/omni_accel.h"
 #include "omni/omni_graph.h"
+#include "omni/omni_hybrid.h"
 
 namespace {
+
+// 加速后端的生命周期必须长于 runner（HybridExecutor 里只持有裸指针）
+std::unique_ptr<omni::AccelBackend> g_backend;
 
 double now_ms() {
     using clock = std::chrono::steady_clock;
@@ -262,6 +268,32 @@ int main(int argc, char** argv) {
         return 1;
     }
     runner.set_batch_cap(batch);
+
+    // OMNI_VK=1     -> 真实 Vulkan（没有 loader/设备就自动退回 CPU）
+    // OMNI_VK=mock  -> 用 mock 后端走完整混合调度（无 GPU 也能验证调度正确性）
+    if (const char* vk = std::getenv("OMNI_VK")) {
+        std::unique_ptr<omni::AccelBackend> backend;
+        if (std::strcmp(vk, "mock") == 0) {
+            backend = omni::make_mock_backend();
+        } else if (vk[0] != '0') {
+            backend = omni::make_vulkan_backend();
+        } else {
+            backend = omni::make_vulkan_backend();
+        }
+        if (backend && backend->init(&err)) {
+            std::fprintf(stderr, "[omni] accel: %s (%s) uma=%d hostmem=%d align=%llu\n",
+                         backend->info().device.c_str(), backend->info().api.c_str(),
+                         int(backend->info().uma), int(backend->info().external_host_memory),
+                         (unsigned long long)backend->info().min_host_align);
+            if (!runner.enable_gpu(backend.get(), &err)) {
+                std::fprintf(stderr, "[omni] GPU 未启用：%s（继续纯 CPU）\n", err.c_str());
+            }
+            g_backend = std::move(backend);
+        } else {
+            std::fprintf(stderr, "[omni] 无可用加速后端：%s（继续纯 CPU）\n",
+                         err.empty() ? "backend init failed" : err.c_str());
+        }
+    }
     if (cmd == "info") return cmd_info(runner);
     if (cmd == "run") {
         const std::string prompt = argc > 3 ? argv[3] : "hello";

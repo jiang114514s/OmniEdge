@@ -49,6 +49,8 @@ jobs:
           python converter/convert.py --model converter/tests/tiny_qwen \
             --out models/tiny.omniex --backend reference
           ./build/test_prefill_parity models/tiny.omniex 1 2 3
+      - name: CPU/Vulkan 混合调度（mock 后端，不需要 GPU）
+        run: ./build/test_hybrid
 
   jni-hostcheck:
     # 没有 NDK 也能查 JNI 签名错误：用最小桩头文件编译

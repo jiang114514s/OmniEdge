@@ -1,0 +1,97 @@
+# CPU + Vulkan 混合推理
+
+> 目标：**大矩阵乘交给 GPU，算子编排留在 CPU，权重一次都不搬**。
+
+## 1. 为什么必须零拷贝
+
+手机上是 UMA（CPU 与 GPU 共享同一块 DDR）。一张 351 MB 的 `.omniex`：
+
+| 做法 | 每 token 的额外开销 |
+|---|---|
+| 传统：CPU 读权重 → 上传到 GPU buffer | 0.35 GB × 2（读+写）× 每秒 token 数 |
+| **本项目：mmap 的页直接导入 VkBuffer** | **0** |
+
+所以 Vulkan 后端的第一原则：**权重永远不 copy**。实现路径：
+
+```
+mmap(.omniex payload)
+   │  (omni_loader: TensorView::data 指向文件映射页)
+   ▼
+vkGetMemoryHostPointerPropertiesEXT      // 问驱动：这块 host 指针能不能当显存用
+   ▼
+VkImportMemoryHostPointerInfoEXT         // 把 host 页导入成 VkDeviceMemory
+   ▼
+vkBindBufferMemory(buffer, imported)     // VkBuffer 直接指向同一组物理页
+```
+
+要求：指针按 `minImportedHostPointerAlignment` 对齐（真机常见 4KB~64KB）。
+`.omniex` 的 payload 本来就是 64 B 对齐、整块 mmap，所以加载器只要把 base 向上取整到该对齐即可。
+
+## 2. 谁算 GPU、谁算 CPU
+
+| 算子 | 位置 | 原因 |
+|---|---|---|
+| 输出层 GEMV（151936×896） | **GPU + CPU 并行** | 单次最大，值得一次队列提交 |
+| FFN / 注意力投影（896×896、4864×896） | CPU（可切 GPU） | 中等，按标定比例决定 |
+| RoPE / RMSNorm / softmax / KV 页管理 | CPU | 逻辑重、数据量小，过 GPU 反而慢 |
+| 采样 | CPU | 同上 |
+
+分片规则在 `omni::plan_split()` 里（纯函数，有单测）：
+
+```
+gpu_rows = clamp(rows × share, >= 256)
+cpu_rows = rows - gpu_rows      // 至少留 1 行给 CPU，防止 GPU 段单点失败
+rows < 256 -> 全 CPU（提交开销比计算还贵）
+```
+
+## 3. 为什么要"自动标定 share"
+
+固定 0.75 是赌 GPU 比 CPU 快 3 倍。但手机 GPU 与 CPU 的吞吐比从 0.3 到 5 都有。
+实测反例（本机用 mock 后端模拟"弱 GPU"）：固定 0.75 时 decode **12.6 → 9.9 tok/s**（变慢），
+因为 GPU 段成了瓶颈。
+
+所以 `HybridExecutor::calibrate()` 在第一次调用时各跑一小段（≤256 行）并计时：
+
+```
+share = r_gpu / (r_gpu + r_cpu)      // r = rows / ms
+```
+
+标定后同一台机器恢复到 **12.6 tok/s**（与纯 CPU 持平，说明调度本身没有引入损耗）。
+
+## 4. 不会卡壳的三条保证
+
+1. **没有 Vulkan → 自动 CPU**：`make_vulkan_backend()` 在未编译 Vulkan 时返回 `nullptr`，
+   `enable_gpu()` 返回 false，`gemv()` 走 CPU 分支。全程不抛异常、不改结果。
+2. **运行期失败 → 一次回退**：提交失败或 fence 超时，立刻用 CPU 补齐这段，并把 `disabled_` 置真
+   （不再每层试错）。测试 `test_hybrid` 里用 `FailingBackend` 覆盖了这个分支。
+3. **结果正确性优先**：GPU 段失败后 CPU 重算，最终 y 必须与纯 CPU 逐元素一致
+   （单测断言 `max|diff| < 1e-3`）。
+
+## 5. 编译与运行
+
+```bash
+# 主机（有 Vulkan SDK 才会编进真后端）
+cmake -B build -DOMNI_BUILD_TESTS=ON core_engine && cmake --build build -j
+
+# shader（NDK 自带 glslangValidator）
+bash core_engine/shaders/build.sh
+
+# 跑
+OMNI_VK=1    ./build/omni_cli bench models/qwen2.5-0.5b-int4.omniex 32 16
+OMNI_VK=mock ./build/omni_cli bench models/qwen2.5-0.5b-int4.omniex 32 16   # 无 GPU 时验证调度
+```
+
+真机上把 `libvulkan.so` 与 `.spv` 放到约定目录即可（见 `docs/android.md`）。
+
+## 6. 已验证 / 未验证
+
+| 项 | 状态 |
+|---|---|
+| 分片逻辑边界（阈值/极端 share/0 行） | ✅ 6 条单测 |
+| mock 后端端到端（导入 → 提交 → 合并） | ✅ 与纯 CPU `max|diff| = 0` |
+| GPU 失败自动回退 | ✅ 单测覆盖 |
+| 自动标定 | ✅ mock 下从 9.9 恢复到 12.6 tok/s |
+| **真实 Vulkan 执行** | ⏳ 需要设备（本机无 Vulkan loader / 无 GPU） |
+
+> 本机没有 Vulkan 运行环境，所以"GPU 真实吞吐"这一栏空着。跑通后请把
+> `OMNI_VK=1 omni_cli bench ...` 的输出补进 `docs/benchmark.md`。

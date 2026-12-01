@@ -1,0 +1,523 @@
+// core_engine/src/omni_vk.cpp
+// -----------------------------------------------------------------------------
+// 真实 Vulkan 后端：把 .omniex 的 Q4_0/Q8_0 权重**零拷贝**导入 GPU，执行 GEMV。
+//
+// 关键设计（手机 UMA 场景）：
+//   1. 权重指针来自 CPU 侧 mmap（omni_loader 的 TensorView::data），本身就在内存里。
+//      用 VK_EXT_external_memory_host 把这块 host 内存直接导入成 VkBuffer，
+//      GPU 通过同一组物理页读 —— 没有任何 upload / readback。
+//   2. 激活 x 与输出 y 用 host-visible + host-coherent 的持久映射内存，
+//      CPU 直接写、GPU 直接读（UMA 上就是同一块 DDR）。
+//   3. 一次 matvec = 一次 command buffer 提交 + 一个 fence；finish() 只等 fence，
+//      不 memcpy 结果（结果本来就在 CPU 可读的映射内存里）。
+//
+// 编译条件：CMake 找到 Vulkan 时定义 OMNI_HAVE_VULKAN（Android NDK 自带 vulkan 头）。
+// 没有 Vulkan 的机器上这个文件不参与编译，make_vulkan_backend() 返回 nullptr，
+// 上层自动退回 CPU —— 这是"不崩、不卡壳"的保证。
+// -----------------------------------------------------------------------------
+#if defined(OMNI_HAVE_VULKAN)
+
+#include <vulkan/vulkan.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "omni/omni_accel.h"
+
+namespace omni {
+namespace {
+
+constexpr int kMaxRowsPerDispatch = 65535;
+
+std::string shader_path(const char* name) {
+    const char* dir = std::getenv("OMNI_SHADER_DIR");
+    std::string base = dir && *dir ? dir : "core_engine/shaders";
+    return base + "/" + name;
+}
+
+std::vector<uint32_t> read_spirv(const std::string& path, std::string* err) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        if (err) *err = "打不开 shader: " + path + "（先跑 core_engine/shaders/build.sh）";
+        return {};
+    }
+    const std::streamsize n = f.tellg();
+    f.seekg(0);
+    std::vector<uint32_t> code(static_cast<size_t>(n) / 4);
+    f.read(reinterpret_cast<char*>(code.data()), n);
+    if (code.empty() || (n % 4) != 0) {
+        if (err) *err = "SPIR-V 长度不合法: " + path;
+        return {};
+    }
+    return code;
+}
+
+class VulkanBackend final : public AccelBackend {
+public:
+    ~VulkanBackend() override { destroy(); }
+
+    bool init(std::string* err) override {
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName = "OmniEdge";
+        app.apiVersion = VK_API_VERSION_1_1;
+
+        uint32_t ext_count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> exts(ext_count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, exts.data());
+        bool has_host_ptr = false;
+        for (auto& e : exts) {
+            if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+                has_host_ptr = true;
+            }
+        }
+        info_.external_host_memory = has_host_ptr;
+        if (!has_host_ptr) {
+            if (err) *err = "设备/loader 不支持 VK_EXT_external_memory_host（零拷贝不可用）";
+            return false;
+        }
+
+        const char* inst_exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+        VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ci.pApplicationInfo = &app;
+        ci.enabledExtensionCount = 1;
+        ci.ppEnabledExtensionNames = inst_exts;
+        if (vkCreateInstance(&ci, nullptr, &instance_) != VK_SUCCESS) {
+            if (err) *err = "vkCreateInstance 失败";
+            return false;
+        }
+
+        uint32_t dev_count = 0;
+        vkEnumeratePhysicalDevices(instance_, &dev_count, nullptr);
+        if (dev_count == 0) {
+            if (err) *err = "没有 Vulkan 物理设备";
+            return false;
+        }
+        std::vector<VkPhysicalDevice> devs(dev_count);
+        vkEnumeratePhysicalDevices(instance_, &dev_count, devs.data());
+        phys_ = devs[0];
+        vkGetPhysicalDeviceProperties(phys_, &props_);
+
+        // 找一个支持 compute 的队列族
+        uint32_t qf_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qf_count, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qf_count, qfs.data());
+        queue_family_ = UINT32_MAX;
+        for (uint32_t i = 0; i < qf_count; ++i) {
+            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                queue_family_ = i;
+                break;
+            }
+        }
+        if (queue_family_ == UINT32_MAX) {
+            if (err) *err = "没有 compute 队列";
+            return false;
+        }
+
+        // 打开 external_memory_host 的设备扩展
+        const char* dev_exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qci.queueFamilyIndex = queue_family_;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = dev_exts;
+        if (vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
+            if (err) *err = "vkCreateDevice 失败（设备可能不支持外部内存）";
+            return false;
+        }
+        vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props2.pNext = &host_props;
+        vkGetPhysicalDeviceProperties2(phys_, &props2);
+        info_.min_host_align = host_props.minImportedHostPointerAlignment;
+
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys_, &mp);
+        for (uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
+            if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                info_.device_local_bytes = mp.memoryHeaps[i].size;
+            }
+        }
+        info_.device = props_.deviceName;
+        info_.api = "vulkan " + std::to_string(VK_VERSION_MAJOR(props_.apiVersion)) + "." +
+                    std::to_string(VK_VERSION_MINOR(props_.apiVersion));
+        // UMA 判定：设备本地堆与主机可见堆是同一块（手机 SoC 的典型形态）
+        info_.uma = (mp.memoryHeapCount == 1);
+
+        // 描述符布局：0=权重，1=x，2=y（全部 storage buffer）
+        VkDescriptorSetLayoutBinding binds[3]{};
+        for (int i = 0; i < 3; ++i) {
+            binds[i].binding = static_cast<uint32_t>(i);
+            binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            binds[i].descriptorCount = 1;
+            binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 3;
+        dl.pBindings = binds;
+        if (vkCreateDescriptorSetLayout(device_, &dl, nullptr, &set_layout_) != VK_SUCCESS) {
+            if (err) *err = "创建 descriptor layout 失败";
+            return false;
+        }
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * 16};
+        VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pci.maxSets = 16;
+        pci.poolSizeCount = 1;
+        pci.pPoolSizes = &pool_size;
+        vkCreateDescriptorPool(device_, &pci, nullptr, &pool_);
+
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &set_layout_;
+        VkPushConstantRange push{};
+        push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        push.size = 16;                       // rows, cols, row_offset, dtype
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &push;
+        vkCreatePipelineLayout(device_, &pl, nullptr, &pipe_layout_);
+
+        VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        cp.queueFamilyIndex = queue_family_;
+        cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        vkCreateCommandPool(device_, &cp, nullptr, &cmd_pool_);
+
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        vkCreateFence(device_, &fi, nullptr, &fence_);
+
+        ready_ = true;
+        return true;
+    }
+
+    const AccelInfo& info() const override { return info_; }
+
+    bool import_weights(const void* host_ptr, size_t bytes, int* handle,
+                        std::string* err) override {
+        if (!ready_) {
+            if (err) *err = "backend 未初始化";
+            return false;
+        }
+        const uint64_t align = info_.min_host_align ? info_.min_host_align : 4096;
+        if (reinterpret_cast<uintptr_t>(host_ptr) % align != 0) {
+            if (err) {
+                *err = "权重指针未按 minImportedHostPointerAlignment(" +
+                       std::to_string(align) + ") 对齐，无法零拷贝导入";
+            }
+            return false;
+        }
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkMemoryHostPointerPropertiesEXT props{
+            VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        if (vkGetMemoryHostPointerPropertiesEXT(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                                host_ptr, &props) != VK_SUCCESS) {
+            if (err) *err = "vkGetMemoryHostPointerPropertiesEXT 失败";
+            return false;
+        }
+
+        Buffer buf;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device_, &bi, nullptr, &buf.buffer) != VK_SUCCESS) {
+            if (err) *err = "vkCreateBuffer 失败";
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, buf.buffer, &req);
+
+        VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        import.pHostPointer = const_cast<void*>(host_ptr);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.pNext = &import;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = 0;
+        // 选一个"知道这块 host 指针合法"的内存类型
+        for (uint32_t i = 0; i < 32; ++i) {
+            if (req.memoryTypeBits & (1u << i)) {
+                ai.memoryTypeIndex = i;
+                break;
+            }
+        }
+        if (vkAllocateMemory(device_, &ai, nullptr, &buf.memory) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, buf.buffer, nullptr);
+            if (err) *err = "导入 host 内存失败（vkAllocateMemory）";
+            return false;
+        }
+        vkBindBufferMemory(device_, buf.buffer, buf.memory, 0);
+        buf.bytes = bytes;
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const int id = next_handle_++;
+        weights_[id] = buf;
+        *handle = id;
+        return true;
+    }
+
+    void release_weights(int handle) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = weights_.find(handle);
+        if (it == weights_.end()) return;
+        vkDestroyBuffer(device_, it->second.buffer, nullptr);
+        vkFreeMemory(device_, it->second.memory, nullptr);
+        weights_.erase(it);
+    }
+
+    bool matvec_async(int handle, DType dtype, const float* x, float* y,
+                      int64_t rows, int64_t cols, std::string* err) override {
+        if (!ready_) {
+            if (err) *err = "backend 未初始化";
+            return false;
+        }
+        Buffer w;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = weights_.find(handle);
+            if (it == weights_.end()) {
+                if (err) *err = "未知权重句柄";
+                return false;
+            }
+            w = it->second;
+        }
+        // 激活/输出用 host-visible 映射内存（UMA 上就是同一块 DDR）
+        HostBuffer* hx = acquire_host_buffer(&host_x_, static_cast<size_t>(cols) * sizeof(float));
+        HostBuffer* hy = acquire_host_buffer(&host_y_, static_cast<size_t>(rows) * sizeof(float));
+        if (!hx || !hy) {
+            if (err) *err = "申请 host-visible 缓冲失败";
+            return false;
+        }
+        std::memcpy(hx->mapped, x, static_cast<size_t>(cols) * sizeof(float));
+
+        VkDescriptorSetAllocateInfo ds{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ds.descriptorPool = pool_;
+        ds.descriptorSetCount = 1;
+        ds.pSetLayouts = &set_layout_;
+        VkDescriptorSet set{};
+        if (vkAllocateDescriptorSets(device_, &ds, &set) != VK_SUCCESS) {
+            if (err) *err = "vkAllocateDescriptorSets 失败";
+            return false;
+        }
+        VkDescriptorBufferInfo infos[3] = {{w.buffer, 0, VK_WHOLE_SIZE},
+                                          {hx->buffer, 0, VK_WHOLE_SIZE},
+                                          {hy->buffer, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet writes[3]{};
+        for (int i = 0; i < 3; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = set;
+            writes[i].dstBinding = static_cast<uint32_t>(i);
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(device_, 3, writes, 0, nullptr);
+
+        VkCommandBufferAllocateInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cb.commandPool = cmd_pool_;
+        cb.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cb.commandBufferCount = 1;
+        VkCommandBuffer cmd{};
+        if (vkAllocateCommandBuffers(device_, &cb, &cmd) != VK_SUCCESS) {
+            if (err) *err = "分配 command buffer 失败";
+            return false;
+        }
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bi);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_for(dtype, err));
+        if (!pipeline_ready_) {
+            vkEndCommandBuffer(cmd);
+            vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
+            return false;
+        }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &set, 0, nullptr);
+        struct Push {
+            int32_t rows;
+            int32_t cols;
+            int32_t row_offset;
+            int32_t dtype;
+        } push{static_cast<int32_t>(rows), static_cast<int32_t>(cols), 0,
+               static_cast<int32_t>(dtype)};
+        vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
+        vkCmdDispatch(cmd, static_cast<uint32_t>((rows + 63) / 64), 1, 1);
+        vkEndCommandBuffer(cmd);
+
+        vkResetFences(device_, 1, &fence_);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS) {
+            if (err) *err = "vkQueueSubmit 失败";
+            return false;
+        }
+        pending_ = {cmd, set, hy, y, rows};
+        return true;
+    }
+
+    bool finish(std::string* err) override {
+        if (!pending_.cmd) return true;
+        if (vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            if (err) *err = "vkWaitForFences 失败";
+            return false;
+        }
+        // 结果在 host-visible 映射内存里，直接交给调用方的 y（不经过显存回读）
+        std::memcpy(pending_.out, pending_.y->mapped,
+                    static_cast<size_t>(pending_.rows) * sizeof(float));
+        vkFreeCommandBuffers(device_, cmd_pool_, 1, &pending_.cmd);
+        pending_ = Pending{};
+        return true;
+    }
+
+    double last_op_ms() const override { return last_ms_; }
+
+private:
+    struct Buffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        size_t bytes = 0;
+    };
+    struct HostBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        size_t bytes = 0;
+    };
+    struct Pending {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        HostBuffer* y = nullptr;
+        float* out = nullptr;
+        int64_t rows = 0;
+    };
+
+    HostBuffer* acquire_host_buffer(HostBuffer* slot, size_t bytes) {
+        if (slot->buffer && slot->bytes >= bytes) return slot;
+        if (slot->buffer) {
+            vkDestroyBuffer(device_, slot->buffer, nullptr);
+            vkFreeMemory(device_, slot->memory, nullptr);
+        }
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (vkCreateBuffer(device_, &bi, nullptr, &slot->buffer) != VK_SUCCESS) return nullptr;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, slot->buffer, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = UINT32_MAX;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys_, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (mp.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i;
+                break;
+            }
+        }
+        if (ai.memoryTypeIndex == UINT32_MAX) return nullptr;
+        if (vkAllocateMemory(device_, &ai, nullptr, &slot->memory) != VK_SUCCESS) return nullptr;
+        vkBindBufferMemory(device_, slot->buffer, slot->memory, 0);
+        vkMapMemory(device_, slot->memory, 0, VK_WHOLE_SIZE, 0, &slot->mapped);
+        slot->bytes = bytes;
+        return slot;
+    }
+
+    VkPipeline pipeline_for(DType dtype, std::string* err) {
+        if (pipeline_ready_) return pipeline_;
+        const char* name = dtype == DType::Q8_0 ? "q8_0_matvec.spv" : "q4_0_matvec.spv";
+        const std::string path = shader_path(name);
+        std::vector<uint32_t> code = read_spirv(path, err);
+        if (code.empty()) return VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = code.size() * 4;
+        sm.pCode = code.data();
+        VkShaderModule mod{};
+        if (vkCreateShaderModule(device_, &sm, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = mod;
+        ci.stage.pName = "main";
+        ci.layout = pipe_layout_;
+        const VkResult r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline_);
+        vkDestroyShaderModule(device_, mod, nullptr);
+        if (r != VK_SUCCESS) {
+            if (err) *err = "创建 compute pipeline 失败";
+            return VK_NULL_HANDLE;
+        }
+        pipeline_ready_ = true;
+        return pipeline_;
+    }
+
+    void destroy() {
+        if (device_) {
+            for (auto& kv : weights_) {
+                vkDestroyBuffer(device_, kv.second.buffer, nullptr);
+                vkFreeMemory(device_, kv.second.memory, nullptr);
+            }
+            weights_.clear();
+            for (HostBuffer* hb : {&host_x_, &host_y_}) {
+                if (hb->buffer) vkDestroyBuffer(device_, hb->buffer, nullptr);
+                if (hb->memory) vkFreeMemory(device_, hb->memory, nullptr);
+            }
+            if (pipeline_) vkDestroyPipeline(device_, pipeline_, nullptr);
+            if (pipe_layout_) vkDestroyPipelineLayout(device_, pipe_layout_, nullptr);
+            if (set_layout_) vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
+            if (pool_) vkDestroyDescriptorPool(device_, pool_, nullptr);
+            if (cmd_pool_) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
+            if (fence_) vkDestroyFence(device_, fence_, nullptr);
+            vkDestroyDevice(device_, nullptr);
+        }
+        if (instance_) vkDestroyInstance(instance_, nullptr);
+    }
+
+    AccelInfo info_;
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props_{};
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    uint32_t queue_family_ = UINT32_MAX;
+    VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool pool_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+    VkFence fence_ = VK_NULL_HANDLE;
+    bool ready_ = false;
+    bool pipeline_ready_ = false;
+    HostBuffer host_x_, host_y_;
+    Pending pending_;
+    double last_ms_ = 0.0;
+    std::mutex mu_;
+    std::map<int, Buffer> weights_;
+    int next_handle_ = 1;
+};
+
+}  // namespace
+
+std::unique_ptr<AccelBackend> make_vulkan_backend() {
+    auto b = std::make_unique<VulkanBackend>();
+    return b;
+}
+
+}  // namespace omni
+#endif  // OMNI_HAVE_VULKAN
