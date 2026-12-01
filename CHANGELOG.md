@@ -2,6 +2,25 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.10.0-dev.4] - 2026-12-01
+
+### Added
+
+- `SECURITY.md` §4.1：账号侧防护（2FA、token 最小权限、轮换、登录记录检查、环境变量用后清理）。
+  代码仓权限只管"能不能改代码"，账号安全必须靠平台设置 —— 这两件事分开写清楚。
+
+### 验证（匿名访问）
+
+| 检查 | 结果 |
+|---|---|
+| `gitcode.com/jiang114/OmniEdge/blob/main/SECURITY.md`（无凭证） | **200**，页面可读 |
+| `github.com/jiang114514s/OmniEdge`（无凭证） | **200** |
+| 匿名写 GitHub contents API | **401** |
+| GitCode `releases/tags/v0.10.0-dev.3`（无凭证） | 200 |
+
+> 注：GitCode 的 `raw.gitcode.com` CDN 对匿名请求返回 403（防盗链），
+> 但网页端 blob 页面正常可读 —— 这不是权限问题，已在此记录以免误判。
+
 ## [0.10.0-dev.3] - 2026-12-01
 
 ### Added

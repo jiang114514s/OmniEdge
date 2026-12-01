@@ -56,6 +56,21 @@ permissions:
   contents: read
 ```
 
+## 4.1 账号本身怎么保护（"别人登不上我的账号"）
+
+代码仓的权限只管"能不能改代码"，账号安全要靠平台侧：
+
+| 措施 | 怎么做 | 作用 |
+|---|---|---|
+| 开 2FA | GitHub：Settings → Password and authentication → Two-factor authentication；GitCode：设置 → 安全设置 | 密码泄露也登不进 |
+| token 最小权限 | 只勾 `repo`（GitHub）/ 只勾仓库读写（GitCode），**不要**勾 `admin`、`delete_repo` | 即使泄露也删不掉仓库 |
+| token 定期轮换 | 每次公开发布后重新生成一次，旧的立即 Revoke | 缩短泄露窗口 |
+| 不在任何地方贴 token | 包括 issue、聊天、截图、CI 日志 | 这是最常见的泄露途径 |
+| 检查登录记录 | GitHub：Settings → Sessions；GitCode：安全设置 → 登录日志 | 发现陌生设备立刻改密 + 退出全部会话 |
+
+本仓库的发布脚本**只从环境变量读 token**，运行结束不落盘；你在本机跑完可以
+`unset GH_TOKEN GC_TOKEN`（PowerShell：`Remove-Item Env:GH_TOKEN`）。
+
 ## 5. 报告问题
 
 发现安全问题请开 Issue（不要贴复现用的敏感数据），或直接提 PR 修。
