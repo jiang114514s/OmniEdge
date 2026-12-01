@@ -255,6 +255,19 @@ class _RawSafeTensors:
         return np.array(arr).reshape(shape)
 
 
+def _to_float32(arr) -> np.ndarray:
+    """把各种 safetensors dtype 统一成 float32。
+
+    坑：safetensors 0.9 会把 bfloat16 原样返回，而 numpy 不认识 bf16，
+    直接 astype(np.float32) 会抛 "data type 'bfloat16' not understood"。
+    bf16 就是 fp32 的高 16 位，所以左移 16 位再按 fp32 解释即可。
+    """
+    if str(getattr(arr, "dtype", "")) == "bfloat16":
+        u = np.asarray(arr.view(np.uint16) if hasattr(arr, "view") else arr).astype(np.uint32)
+        return (u << 16).view(np.float32)
+    return np.asarray(arr, dtype=np.float32)
+
+
 def iter_hf_tensors(model_dir: Path) -> Iterable[Tuple[str, np.ndarray]]:
     """按文件顺序读出所有权重，返回 (hf_name, float32 数组)。
 
@@ -272,14 +285,23 @@ def iter_hf_tensors(model_dir: Path) -> Iterable[Tuple[str, np.ndarray]]:
 
         for shard in shards:
             if lib:
-                from safetensors import safe_open
-                with safe_open(str(shard), framework="np", device="cpu") as f:
-                    for name in f.keys():
-                        yield name, np.asarray(f.get_tensor(name), dtype=np.float32)
-            else:
-                reader = _RawSafeTensors(shard)
-                for name in reader.keys():
-                    yield name, np.asarray(reader.get(name), dtype=np.float32)
+                # 真机踩坑：某些 safetensors 版本（如 0.9.0rc）遇到 bfloat16 会直接抛
+                # "data type 'bfloat16' not understood" —— 于是"装了库反而比不装更糟"。
+                # 这里先试一下，失败就整片退回内置读取器（它手工解 BF16，稳定）。
+                try:
+                    from safetensors import safe_open
+                    with safe_open(str(shard), framework="np", device="cpu") as f:
+                        names = list(f.keys())
+                        for name in names:
+                            yield name, _to_float32(f.get_tensor(name))
+                    continue
+                except TypeError as exc:
+                    log("safetensors 读不了 bf16（%s），改用内置读取器：%s" % (exc, shard.name))
+                except Exception as exc:                       # noqa: BLE001
+                    log("safetensors 读取失败（%s），改用内置读取器：%s" % (exc, shard.name))
+            reader = _RawSafeTensors(shard)
+            for name in reader.keys():
+                yield name, _to_float32(reader.get(name))
         return
 
     bins = sorted(model_dir.glob("pytorch_model*.bin"))

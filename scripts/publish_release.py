@@ -140,6 +140,7 @@ def main() -> int:
     ap.add_argument("--message", required=True)
     ap.add_argument("--title", default=None)
     ap.add_argument("--body-file", default="CHANGELOG.md")
+    ap.add_argument("--prerelease", action="store_true", help="标成 pre-release（开发版）")
     args = ap.parse_args()
 
     token = os.environ.get("GH_TOKEN", "")
@@ -207,7 +208,7 @@ def main() -> int:
 
     st, rel = call(token, "POST", "/repos/%s/%s/releases" % (owner, args.repo),
                    {"tag_name": args.tag, "name": args.title or args.tag,
-                    "body": body, "draft": False, "prerelease": False})
+                    "body": body, "draft": False, "prerelease": bool(args.prerelease)})
     print("commit", sha)
     print("release", st, rel.get("html_url", rel.get("error", "")))
     return 0 if st in (200, 201) else 1

@@ -2,6 +2,30 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.10.0-dev.1] - 2026-12-01
+
+> 从这一版开始执行 [`docs/release-policy.md`](docs/release-policy.md)：
+> 每 10 个 dev + CI 全绿才发 0.1 递增的正式版；失败的 dev 会被 `release.py prune` 删掉。
+
+### Added
+
+- `scripts/release.py`：`status` / `dev` / `official` / `prune` 四个动作，
+  发版前自动跑 preflight + `tests/run_all.py`，正式版还要求"10 个 dev + 最新 CI 全绿"。
+- `docs/release-policy.md`：三类版本、门槛、删除规则、为什么这么定。
+- `VERSION` 文件：记录当前 dev 计数。
+
+### Fixed
+
+- **safetensors ≥0.9 读 bf16 直接抛异常**（`data type 'bfloat16' not understood`）：
+  装了库反而比不装更糟。现在捕获后整片退回内置 `_RawSafeTensors`（手工解 BF16）。
+
+### 负结果（做了、量了、不采纳）
+
+| 尝试 | 结果 | 结论 |
+|---|---|---|
+| 8 行 kernel 加软件预取（`_mm_prefetch`，提前 4 个 block） | decode 13.5~14.1（对照 14.0~14.1） | 无收益，已回滚；流式读取下预取只会增加 L1 压力 |
+| embed 用 q4_0（文件 351 → 283 MB） | decode 13.8~14.1（无提升），且"量化"问题答错 | 不采纳；q4 解包开销吃掉了带宽收益，质量还降了 |
+
 ## [0.9.1] - 2026-12-01
 
 主题：**decode 再抠 11%，并把"跨 token 流水线"这件事说清楚。**

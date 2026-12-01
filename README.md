@@ -245,6 +245,7 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | Android JNI / Kotlin / Gradle | ✅ 骨架完成 ⏳ 待真机（需要你的设备） |
 | `desktop_train` 手写循环 | ✅ 本机 CPU 实跑通过（torch 2.15 CPU） |
 | 真机 benchmark 数字 | ⬜ 需要设备（`docs/benchmark.md` 空表已准备好） |
+| 版本策略 | ✅ [`docs/release-policy.md`](docs/release-policy.md)：每 10 个 dev + CI 全绿 → 0.1 递增正式版；失败 dev 自动删 |
 | 通用 IR | ⬜ Roadmap v0.2 |
 
 ---
