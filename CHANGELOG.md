@@ -2,6 +2,33 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.9.1] - 2026-12-01
+
+主题：**decode 再抠 11%，并把"跨 token 流水线"这件事说清楚。**
+
+### Added
+
+- Q4_0 单 token GEMV 改为 **8 行一批**（原 4 行）：x 的向量被 8 个输出行共享。
+- `matmul_group()`：把共享同一个 x 的多个 GEMV（q/k/v、gate/up）**合并成一次并行派发**。
+  decode 每层从 6 次 `parallel_for` 降到 2 次，省掉 4 次唤醒+屏障（每次几十 us）。
+
+### 实测（真实 0.5B，桌面 4 线程，空载）
+
+| 版本 | decode | prefill 32 tok |
+|---|---:|---:|
+| v0.8 | 12.6 tok/s | 1245 ms |
+| **v0.9.1** | **14.0~14.1 tok/s** | 1206 ms |
+
+### 关于"跨 token 流水线"（原计划的下一步，结论是**不做**）
+
+想让 GPU 算 token N 的同时 CPU 算 N+1 —— 但 decode 是严格串行的：N+1 的输入就是 N 的采样结果，
+没有可重叠的独立工作。硬做只能靠 speculative decoding（草稿模型 + 验证），那是另一个量级的工程。
+所以这一版把力气花在**降低派发开销**上（上面的合并派发），这是 decode 路径上真实存在的浪费。
+
+真正还能挖的两处，留给 v0.10：
+1. prefill 的 FFN 批量 GEMV 上 GPU（需要 GEMM kernel，不是现在的 GEMV）；
+2. KV 页的预取与 attention 的块化（当前 attention 是逐 head 标量点积）。
+
 ## [0.9.0] - 2026-12-01
 
 主题：**CPU + Vulkan 混合推理（零拷贝）+ 训练曲线消融。**

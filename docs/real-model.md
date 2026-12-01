@@ -162,6 +162,21 @@ for each weight row:
 
 数值一致性：融合 kernel vs 顺序实现 `max|diff| = 6.5e-05`，argmax 一致。
 
+### 3.2.1b 再抠 11%：8 行 kernel + 合并派发（v0.9.1）
+
+两处改动，都不改数值语义：
+
+1. **单 token GEMV 从 4 行一批改成 8 行一批**：x 的 4 个向量被 8 个输出行共享，寄存器压力仍然可控。
+2. **合并并行派发**：q/k/v 三次 GEMV 合成一次 `parallel_for`，gate/up 也合成一次。
+   decode 每层原本 6 次派发（每次都有唤醒 + 屏障，几十 us），现在 2 次 —— 24 层省下的就是毫秒级。
+
+| 版本 | decode |
+|---|---:|
+| v0.8（批量 + 融合 kernel） | 12.6 tok/s |
+| **v0.9.1（8 行 + 合并派发）** | **14.0~14.1 tok/s** |
+
+prefill 基本不变（1206~1335 ms，噪声内）—— 因为 prefill 走的是批量路径，本来就只有 2 次派发。
+
 ### 3.2.2 批大小扫（32 token prefill，OMNI_BATCH）
 
 | batch | prefill ms |

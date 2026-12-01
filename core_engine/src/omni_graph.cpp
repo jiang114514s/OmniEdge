@@ -374,16 +374,39 @@ void Qwen2Runner::matmul(const TensorView& w, const float* x, float* y,
     });
 }
 
+void Qwen2Runner::matmul_group(const TensorView* const* ws, const int64_t* rows_each, int n,
+                               const float* x, float* const* ys, int64_t cols) const {
+    int64_t total = 0;
+    for (int i = 0; i < n; ++i) total += rows_each[i];
+
+    pool_->parallel_for(total, [&](int64_t begin, int64_t end) {
+        int which = 0;
+        int64_t base = 0;
+        for (int64_t r = begin; r < end; ++r) {
+            // 把"全局行号"映射到 (第几个张量, 张量内行号)；n 很小（2~3），线性扫即可
+            while (which + 1 < n && r >= base + rows_each[which]) {
+                base += rows_each[which];
+                ++which;
+            }
+            ys[which][r - base] = dot_row(*ws[which], r - base, cols, x);
+        }
+    });
+}
+
 void Qwen2Runner::layer_forward(int layer, int pos) {
     TensorView* L = &layer_w_[static_cast<size_t>(layer) * kLayerTensors];
 
     // ---- 1. Attention 前 norm
     rms_norm(x_, static_cast<const float*>(L[kAttnNorm].data), xn_, hidden_, 1e-6f);
 
-    // ---- 2. QKV 投影（+ 可选 bias）
-    matmul(L[kAttnQ], xn_, q_, n_head_ * head_dim_, hidden_);
-    matmul(L[kAttnK], xn_, k_, n_kv_head_ * head_dim_, hidden_);
-    matmul(L[kAttnV], xn_, v_, n_kv_head_ * head_dim_, hidden_);
+    // ---- 2. QKV 投影（+ 可选 bias）：三次 GEMV 合成一次并行派发
+    {
+        const TensorView* ws[3] = {&L[kAttnQ], &L[kAttnK], &L[kAttnV]};
+        const int64_t rows[3] = {n_head_ * head_dim_, n_kv_head_ * head_dim_,
+                                 n_kv_head_ * head_dim_};
+        float* ys[3] = {q_, k_, v_};
+        matmul_group(ws, rows, 3, xn_, ys, hidden_);
+    }
     {
         const TensorView* bq = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasQ];
         const TensorView* bk = &layer_b_[static_cast<size_t>(layer) * kLayerBiases + kBiasK];
@@ -436,9 +459,13 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
     // ---- 7. FFN 前 norm
     rms_norm(x_, static_cast<const float*>(L[kFfnNorm].data), xn_, hidden_, 1e-6f);
 
-    // ---- 8. SwiGLU：gate/up 并行投影 → 激活 → down
-    matmul(L[kFfnGate], xn_, gate_, ffn_dim_, hidden_);
-    matmul(L[kFfnUp], xn_, up_, ffn_dim_, hidden_);
+    // ---- 8. SwiGLU：gate/up 合成一次派发 → 激活 → down
+    {
+        const TensorView* ws[2] = {&L[kFfnGate], &L[kFfnUp]};
+        const int64_t rows[2] = {ffn_dim_, ffn_dim_};
+        float* ys[2] = {gate_, up_};
+        matmul_group(ws, rows, 2, xn_, ys, hidden_);
+    }
     swiglu(gate_, up_, gate_, ffn_dim_);
     matmul(L[kFfnDown], gate_, ffn_, hidden_, ffn_dim_);
     vec_add(x_, ffn_, hidden_);

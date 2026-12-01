@@ -85,6 +85,12 @@ private:
 
     float dot_row(const TensorView& w, int64_t row, int64_t cols, const float* x) const;
     void matmul(const TensorView& w, const float* x, float* y, int64_t rows, int64_t cols) const;
+
+    // 把多个共享同一个 x 的 GEMV 合成**一次**并行派发（q/k/v、gate/up）。
+    // 为什么值得：每次 parallel_for 都要唤醒+屏障（几十 us），decode 每层有 6 次这样的派发，
+    // 合成 2 次能省掉 4 次屏障 —— 24 层下来是毫秒级。
+    void matmul_group(const TensorView* const* ws, const int64_t* rows_each, int n,
+                      const float* x, float* const* ys, int64_t cols) const;
     void layer_forward(int layer, int pos);
 
     // ---- 批量 prefill（v0.6）：一次算 T 个 token，权重只读一遍 ----

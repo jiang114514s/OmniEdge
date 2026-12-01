@@ -321,7 +321,7 @@ static float vec_dot_q8_0_scalar(const block_q8_0* w, const float* x, int64_t n)
 #if defined(__AVX2__)
 // 4 行一批的 kernel：x 的加载被 4 个输出行共享，循环/指针开销摊薄 4 倍。
 // 这是 v0.4 的第二个优化点 —— 单行 SIMD 只到 2.2x，瓶颈在"每行一次的簿记"。
-static void matmul_q4_0_4rows(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
+static void matmul_q4_0_8rows(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
                               const float* x, float* y) {
     const int64_t nb = n_cols / kQK;
     const int64_t stride = nb;
@@ -334,13 +334,11 @@ static void matmul_q4_0_4rows(const block_q4_0* w, int64_t n_rows, int64_t n_col
     };
 
     int64_t r = 0;
-    for (; r + 4 <= n_rows; r += 4) {
-        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-        __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
-        const block_q4_0* w0 = w + (r + 0) * stride;
-        const block_q4_0* w1 = w + (r + 1) * stride;
-        const block_q4_0* w2 = w + (r + 2) * stride;
-        const block_q4_0* w3 = w + (r + 3) * stride;
+    for (; r + 8 <= n_rows; r += 8) {
+        __m256 accs[8];
+        for (int k = 0; k < 8; ++k) accs[k] = _mm256_setzero_ps();
+        const block_q4_0* base_rows[8];
+        for (int k = 0; k < 8; ++k) base_rows[k] = w + (r + k) * stride;
 
         for (int64_t i = 0; i < nb; ++i) {
             const __m256 x_lo0 = _mm256_loadu_ps(x + i * kQK);
@@ -348,10 +346,9 @@ static void matmul_q4_0_4rows(const block_q4_0* w, int64_t n_rows, int64_t n_col
             const __m256 x_hi0 = _mm256_loadu_ps(x + i * kQK + 16);
             const __m256 x_hi1 = _mm256_loadu_ps(x + i * kQK + 24);
 
-            const block_q4_0* rows[4] = {w0 + i, w1 + i, w2 + i, w3 + i};
-            __m256 accs[4] = {acc0, acc1, acc2, acc3};
-            for (int k = 0; k < 4; ++k) {
-                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[k]->qs));
+            for (int k = 0; k < 8; ++k) {
+                const block_q4_0* rowp = base_rows[k] + i;
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rowp->qs));
                 const __m256i bytes = _mm256_cvtepu8_epi16(raw);
                 const __m256i lo16 = _mm256_and_si256(bytes, mask);
                 const __m256i hi16 = _mm256_srli_epi16(bytes, 4);
@@ -363,9 +360,8 @@ static void matmul_q4_0_4rows(const block_q4_0* w, int64_t n_rows, int64_t n_col
                     _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(hi16, 0), eight)), x_hi0, s);
                 s = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(hi16, 1), eight)), x_hi1, s);
-                accs[k] = _mm256_fmadd_ps(s, _mm256_set1_ps(fp16_to_fp32(rows[k]->d)), accs[k]);
+                accs[k] = _mm256_fmadd_ps(s, _mm256_set1_ps(fp16_to_fp32(rowp->d)), accs[k]);
             }
-            acc0 = accs[0]; acc1 = accs[1]; acc2 = accs[2]; acc3 = accs[3];
         }
 
         auto horadd = [](__m256 v) {
@@ -376,10 +372,7 @@ static void matmul_q4_0_4rows(const block_q4_0* w, int64_t n_rows, int64_t n_col
             lo = _mm_hadd_ps(lo, lo);
             return _mm_cvtss_f32(lo);
         };
-        y[r + 0] = horadd(acc0);
-        y[r + 1] = horadd(acc1);
-        y[r + 2] = horadd(acc2);
-        y[r + 3] = horadd(acc3);
+        for (int k = 0; k < 8; ++k) y[r + k] = horadd(accs[k]);
     }
     for (; r < n_rows; ++r) {
         y[r] = vec_dot_q4_0_avx2(w + r * stride, x, n_cols);
@@ -431,7 +424,7 @@ void matmul_q4_0(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
                  const float* x, float* y) {
     // 行内严格串行；行间并行由调用方（线程池）切分。
 #if defined(__AVX2__)
-    matmul_q4_0_4rows(w, n_rows, n_cols, x, y);
+    matmul_q4_0_8rows(w, n_rows, n_cols, x, y);
 #else
     for (int64_t r = 0; r < n_rows; ++r) {
         y[r] = vec_dot_q4_0(w + r * (n_cols / kQK), x, n_cols);
