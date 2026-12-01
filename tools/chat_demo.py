@@ -58,8 +58,10 @@ def main() -> int:
     if out.returncode != 0:
         print("gen failed:", out.stderr[:400])
         return 1
+    # 只认 "IDS <n>" 这一行，后面紧跟 id 列表（stdout 里可能还混着别的诊断）
     lines = [l for l in out.stdout.splitlines() if l.strip()]
-    gen_ids = [int(x) for x in lines[1].split()] if len(lines) > 1 else []
+    idx = next((i for i, l in enumerate(lines) if l.startswith("IDS ")), None)
+    gen_ids = [int(x) for x in lines[idx + 1].split()] if idx is not None and idx + 1 < len(lines) else []
     print("[2] %s" % (out.stderr.strip() or "generated %d tokens" % len(gen_ids)))
 
     reply = tk.decode(gen_ids)

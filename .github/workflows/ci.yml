@@ -24,6 +24,10 @@ jobs:
           python converter/verify_omniex.py models/tiny.omniex --check-sha
       - name: 全量自检（格式模糊测试 / 量化语义 / 分页 KV / 调度判据）
         run: python tests/run_all.py
+      - name: 发布前一致性检查（CMake / CI 引用的文件必须存在）
+        run: |
+          python -c "import sys; sys.path.insert(0,'scripts'); import publish_release as p; \
+                     problems = p.preflight(); print(problems); sys.exit(1 if problems else 0)"
 
   cpp:
     runs-on: ubuntu-latest

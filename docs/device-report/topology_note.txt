@@ -1,0 +1,5 @@
+--- 只看 core_id 会把跨簇的 cpu3/cpu7 误判为同核 ---
+cpu3: pkg=1 core_id=0
+cpu7: pkg=2 core_id=0
+
+结论：去重键必须是 (physical_package_id, core_id) 而不是单一 core_id

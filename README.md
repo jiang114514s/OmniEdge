@@ -190,7 +190,7 @@ Notebook 会：加载同一份 `.omniex` → 反量化成 fp32 shadow → 注入
 ## 实测（不是估算，都在本机跑出来的）
 
 ```bash
-python tests/run_all.py            # Python 侧 11/11 通过
+python tests/run_all.py            # Python 侧 12/12 通过
 python desktop_train/loss_scheduler.py
 # C++ 侧（任意 C++17 编译器，无 cmake 也行，见 docs/build.md）
 g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
@@ -209,6 +209,7 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
 | **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
 | 真实模型桌面速度 | decode **5.4 tok/s**、prefill **104 ms/token**（32 token 3.3 s）@ 4 线程；标量基线 1.60 tok/s，累计 **6.3×** |
+| **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **3866 ms**（拓扑修复后，多线程从"完全失效"变为有效）；详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |
 
 | 图 | 内容 |
 |---|---|

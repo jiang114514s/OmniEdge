@@ -1,0 +1,24 @@
+# CPU topology raw dump
+
+cpu0 max_freq=2016000 core_id=0 physical_package_id=0
+cpu1 max_freq=2016000 core_id=1 physical_package_id=0
+cpu2 max_freq=2016000 core_id=2 physical_package_id=0
+cpu3 max_freq=2803200 core_id=0 physical_package_id=1
+cpu4 max_freq=2803200 core_id=1 physical_package_id=1
+cpu5 max_freq=2803200 core_id=2 physical_package_id=1
+cpu6 max_freq=2803200 core_id=3 physical_package_id=1
+cpu7 max_freq=3187200 core_id=0 physical_package_id=2
+
+# /proc/meminfo
+MemTotal:       11412752 kB
+MemFree:           99896 kB
+MemAvailable:    2712180 kB
+SwapTotal:      14680056 kB
+
+# props
+SM8550
+kalama
+15
+35
+arm64-v8a,armeabi-v7a,armeabi
+OnePlus/PJA110/OP5943L1:15/AP3A.240617.008/T.1d6db18-10466-10467:user/release-keys

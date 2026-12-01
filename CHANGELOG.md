@@ -2,6 +2,68 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.7.0] - 2026-12-01
+
+主题：**把真机报告里的两条 Known issues 修掉：ARM NEON 内核 + 拓扑回归测试。**
+
+### Added
+
+- **NEON 内核**（`omni_ops.cpp`，`__ARM_NEON`）：Q4_0 与 Q8_0 点积的 ARM 实现。
+  交叉编译验证：`zig c++ -target aarch64-linux-gnu -O3 -Wall -Wextra` 零警告通过。
+  真机上由 `test_ops` 的 `vec_dot == dot(dequant)` 用例验证数值（见 §验证）。
+- **运行时向量自检** `omni_simd_selfcheck()`：加载模型时用确定性数据对拍"向量内核 vs 标量内核"，
+  对不上就永久退回标量并在日志里写明 `-> 已退回标量内核`。
+  理由很直接：NEON 只能在开发机上交叉编译，真机行为没法本地验证 —— 与其赌，不如对拍。
+- `select_performance_cores()`：把频档聚类抽成纯函数，新增 4 条单测
+  （SM8550 三档频率 → `[7,3,4,5,6]`、同频机器、频率全未知兜底、按频率降序）。
+- `docs/device-report/`：真机实验报告全文（DEVICE_REPORT.md / CPU 拓扑原始 dump / logits / prompt ids）。
+- `docs/patches/`：本次拓扑修复的完整文件与设计注释（历史存档）。
+- `PACKAGE_README.md`：真机验证包的说明。
+
+### Fixed
+
+- **拓扑判定**（来自真机报告）：90% 硬阈值在 SM8550 上把 2.803 GHz 判成小核，`big_cores` 只剩 `[7]`，
+  所有线程被钉到同一颗核 → 多线程完全失效（1/2/4/6 线程都是 2.2 tok/s）。
+  改为"与已纳入最低频落差 ≤15%"的频档聚类；去重键改为 `(physical_package_id, core_id)`。
+- `Qwen2Runner::load` 的诊断信息从 stdout 改到 stderr（`omni_cli logits/gen` 的 stdout 只留数据）。
+- `tools/chat_demo.py` 改为按 `IDS ` 行定位，不再假设固定行号。
+- **CI 的 cpp job 失败根因**：`core_engine/CMakeLists.txt` 曾引用尚未提交的
+  `tests/test_prefill_parity.cpp`（发布脚本在我补文件前就把 tree 传上去了）。
+  现在发布脚本带 **preflight**：CMake 里引用的每个源文件必须存在，否则拒绝发布。
+
+### Docs
+
+- README 对齐真机实测：Python 测试 12/12（原写 11/11）、模型 351.0 MB（原写 380 MB）、
+  真实 0.5B 的 C++↔numpy 对齐在真机上 `max|diff| = 4.125e-05`（桌面为 9.5e-05，两者都记录）。
+- 删除"NEON 逐位对齐测试"这类与代码状态不符的表述 —— 现在 NEON 是真实现了，并且有对拍。
+
+## [0.6.2] - 2026-12-01
+
+主题：**真机（OnePlus PKG110 / SM8550 / Android 15）实测与拓扑绑定修复。**
+
+### Fixed
+
+- **`detect_topology` 的 90% 硬阈值在多丛集 SoC 上退化为单核**（`omni_affinity.cpp`）。
+  原实现只保留"与最高频相差 ≤10%"的核；SM8550 上 3.187 GHz 与 2.803 GHz 差 13.7%，
+  导致 3 个 2.8G 核被判成小核、`big_cores` 只剩 `[7]`。下游 `omni_thread_pool.cpp`
+  的 `big_cores[i % size()]` 恒为 7，**所有 worker 与调用线程都被绑到同一颗核**。
+  实测 1/2/4/6 线程 decode 分别为 2.27 / 2.28 / 2.33 / 2.17 tok/s —— 多线程完全无效。
+- **去重键必须是 `(physical_package_id, core_id)` 而非单一 `core_id`**。
+  真机实测 cpu3 = `pkg1/core0`、cpu7 = `pkg2/core0`，分属不同 cluster、是两颗独立物理核；
+  只用 `core_id` 去重会误删 cpu3（5 线程 3.18 → 修正后 3.96 tok/s）。
+
+### 实测（OnePlus PKG110 / SM8550，clang 21.1.8 本机原生编译）
+
+| threads | 修复前 decode | 修复后 decode |
+|---:|---:|---:|
+| 1 | 2.27 | 2.12 |
+| 2 | 2.28 | 3.12 |
+| 3 | — | **4.60** |
+| 4 | 2.33 | 3.00~3.47 |
+| 5 | — | 3.94 |
+
+prefill 32 token：11956 ms → 3866 ms（−68%）。logits 修复前后逐字节相同。
+
 ## [0.6.1] - 2025-12-01
 
 ### Added

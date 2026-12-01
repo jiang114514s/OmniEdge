@@ -9,6 +9,8 @@
 // -----------------------------------------------------------------------------
 #pragma once
 
+#include <string>
+
 #include "omni/omni_types.h"
 
 namespace omni {
@@ -37,6 +39,11 @@ void rope_apply(float* q, float* k, int64_t n_head, int64_t n_kv_head,
 
 // ---- SwiGLU: out = silu(gate) * up
 void swiglu(const float* gate, const float* up, float* out, int64_t n);
+
+// ---- 运行时自检：向量内核与标量内核数值对拍
+//   x86 上是 AVX2 vs 标量，ARM 上是 NEON vs 标量；失败时自动退回标量并返回 false。
+//   在 Qwen2Runner::load 里调用一次（结果会打印到日志）。
+bool omni_simd_selfcheck(std::string* detail = nullptr);
 
 // ---- 数值工具
 void softmax_inplace(float* x, int64_t n);

@@ -82,6 +82,38 @@ def call(token: str, method: str, path: str, payload=None, retries: int = 4):
     return 0, {"error": last or "unknown"}
 
 
+def preflight() -> list:
+    """发布前自检：把"引用存在性"这种低级错误挡在推送之前。
+
+    真实事故：v0.6.0 发布时 CMakeLists 已经引用了 tests/test_prefill_parity.cpp，
+    但那个文件我还没写 —— 于是 GitHub CI 的 cpp job 编译失败（1 error），
+    而本地因为不用 cmake，根本没发现。**发布脚本必须自己检查这一致性。**
+    """
+    problems = []
+    cmake = ROOT / "core_engine" / "CMakeLists.txt"
+    if cmake.exists():
+        import re
+        text = cmake.read_text(encoding="utf-8")
+        for block in re.findall(r"add_(?:executable|library)\(([^)]*)\)", text):
+            parts = [p.strip() for p in block.replace("\n", " ").split() if p.strip()]
+            for p in parts[1:]:
+                if p.endswith(".cpp") or p.endswith(".c"):
+                    if not (ROOT / "core_engine" / p).exists():
+                        problems.append("CMake 引用了不存在的源文件: core_engine/" + p)
+    ci = ROOT / ".github" / "workflows" / "ci.yml"
+    if ci.exists():
+        import re
+        text = ci.read_text(encoding="utf-8")
+        for m in re.findall(r"(?:python|python3)\s+([A-Za-z0-9_./-]+\.py)", text):
+            if not (ROOT / m).exists():
+                problems.append("CI 引用了不存在的脚本: " + m)
+        # 只匹配"以 tests/ 开头"的路径，别把 converter/tests/... 截成 tests/...
+        for m in re.findall(r"(?<![A-Za-z0-9_./-])tests/[A-Za-z0-9_./-]+\.(?:cpp|py)", text):
+            if not (ROOT / m).exists():
+                problems.append("CI 引用了不存在的测试: " + m)
+    return problems
+
+
 def collect():
     out = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -123,6 +155,14 @@ def main() -> int:
 
     st, ref = call(token, "GET", "/repos/%s/%s/git/ref/heads/main" % (owner, args.repo))
     parents = [ref["object"]["sha"]] if st == 200 and "object" in ref else []
+
+    problems = preflight()
+    if problems:
+        print("preflight 失败，拒绝发布：", file=sys.stderr)
+        for p in problems:
+            print("  - " + p, file=sys.stderr)
+        return 1
+    print("preflight ok", flush=True)
 
     files = collect()
     print("collect %d files" % len(files), flush=True)

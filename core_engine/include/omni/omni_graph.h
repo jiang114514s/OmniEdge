@@ -42,8 +42,11 @@ public:
 
     bool load(const std::string& path, int n_threads, int max_tokens, std::string* err);
 
-    // 一次性喂入 prompt 的全部 token，返回最后一个位置的 logits。
-    bool prefill(const int32_t* tokens, int n_tokens, std::vector<float>* logits);
+    // 一次性喂入 prompt 的 token，返回最后一个位置的 logits。
+    // start_pos > 0 表示"前 start_pos 个位置的 KV 页已经在缓存里"，只算新增部分 ——
+    // 这是多轮对话 TTFT 不随历史增长的关键（真机报告 §3.3 指出必须能测到这一点）。
+    bool prefill(const int32_t* tokens, int n_tokens, std::vector<float>* logits,
+                 int start_pos = 0);
 
     // 增量解码一个 token（pos 为绝对位置），返回该位置 logits。
     bool decode(int32_t token, int pos, std::vector<float>* logits);
@@ -70,6 +73,7 @@ private:
     void matmul_batch(const TensorView& w, const float* X, float* Y,
                       int64_t T, int64_t rows, int64_t cols) const;
     void layer_forward_batch(int layer, int base_pos, int T);
+    bool verbose_ = true;
     int batch_cap_ = 64;
     std::vector<float> bx_, bxn_, bq_, bk_, bv_, battn_, bproj_, bg_, bu_, bffn_;
 

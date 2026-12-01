@@ -2,6 +2,7 @@
 #include "omni/omni_ops.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -11,6 +12,14 @@
 // ---------------------------------------------------------------------------
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+
+// ARM 的 NEON：手机端唯一能用的向量指令集（x86 的 AVX2 在 ARM 上不存在）。
+// 真机报告（docs/device-report/）指出"ARM 分支没有 NEON"是 2~6 tok/s 的主因，
+// 因此在 v0.7 补上。数值语义与标量版一致：仍按 block 顺序累加。
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define OMNI_NEON 1
 #endif
 
 namespace omni {
@@ -136,10 +145,102 @@ static float vec_dot_q4_0_avx2(const block_q4_0* w, const float* x, int64_t n) {
 }
 #endif
 
-float vec_dot_q4_0(const block_q4_0* w, const float* x, int64_t n) {
-#if defined(__AVX2__)
-    return vec_dot_q4_0_avx2(w, x, n);
+// 全局开关：万一向量内核在某个 SoC 上算出错值，可以在运行时退回标量。
+// 为什么需要它：NEON 代码只能在开发机上交叉编译，真机行为没法在这里验证。
+// 与其"赌它对"，不如在加载模型时做一次对拍（见 omni_simd_selfcheck）。
+static bool g_force_scalar = false;
+
+static float vec_dot_q4_0_scalar(const block_q4_0* w, const float* x, int64_t n);
+static float vec_dot_q8_0_scalar(const block_q8_0* w, const float* x, int64_t n);
+
+#if defined(OMNI_NEON)
+// 4 个 u8（半字节已拆好）-> 4 个 float（减 8）
+static inline float32x4_t q4_nibbles_to_f32(uint16x4_t nib) {
+    const uint32x4_t u32 = vmovl_u16(nib);
+    return vsubq_f32(vcvtq_f32_u32(u32), vdupq_n_f32(8.0f));
+}
+
+static inline float omni_hadd_f32x4(float32x4_t v) {
+#if defined(__aarch64__)
+    return vaddvq_f32(v);
 #else
+    float32x2_t s = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+    return vget_lane_f32(vpadd_f32(s, s), 0);
+#endif
+}
+
+static float vec_dot_q4_0_neon(const block_q4_0* w, const float* x, int64_t n) {
+    const int64_t nb = n / kQK;
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8x16_t q = vld1q_u8(w[i].qs);
+        const uint8x16_t lo = vandq_u8(q, vdupq_n_u8(0x0F));
+        const uint8x16_t hi = vshrq_n_u8(q, 4);
+        const float* xb = x + i * kQK;
+        const float32x4_t d4 = vdupq_n_f32(fp16_to_fp32(w[i].d));
+
+        // 低半字节 -> x[0..15]
+        const uint16x8_t lo_a = vmovl_u8(vget_low_u8(lo));       // 低 8 个
+        const uint16x8_t lo_b = vmovl_u8(vget_high_u8(lo));      // 高 8 个
+        float32x4_t s0 = vmulq_f32(q4_nibbles_to_f32(vget_low_u16(lo_a)), vld1q_f32(xb));
+        s0 = vmlaq_f32(s0, q4_nibbles_to_f32(vget_high_u16(lo_a)), vld1q_f32(xb + 4));
+        s0 = vmlaq_f32(s0, q4_nibbles_to_f32(vget_low_u16(lo_b)), vld1q_f32(xb + 8));
+        s0 = vmlaq_f32(s0, q4_nibbles_to_f32(vget_high_u16(lo_b)), vld1q_f32(xb + 12));
+
+        // 高半字节 -> x[16..31]
+        const uint16x8_t hi_a = vmovl_u8(vget_low_u8(hi));
+        const uint16x8_t hi_b = vmovl_u8(vget_high_u8(hi));
+        float32x4_t s1 = vmulq_f32(q4_nibbles_to_f32(vget_low_u16(hi_a)), vld1q_f32(xb + 16));
+        s1 = vmlaq_f32(s1, q4_nibbles_to_f32(vget_high_u16(hi_a)), vld1q_f32(xb + 20));
+        s1 = vmlaq_f32(s1, q4_nibbles_to_f32(vget_low_u16(hi_b)), vld1q_f32(xb + 24));
+        s1 = vmlaq_f32(s1, q4_nibbles_to_f32(vget_high_u16(hi_b)), vld1q_f32(xb + 28));
+
+        acc0 = vmlaq_f32(acc0, s0, d4);
+        acc1 = vmlaq_f32(acc1, s1, d4);
+    }
+    return omni_hadd_f32x4(vaddq_f32(acc0, acc1));
+}
+
+static float vec_dot_q8_0_neon(const block_q8_0* w, const float* x, int64_t n) {
+    const int64_t nb = n / kQK;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int64_t i = 0; i < nb; ++i) {
+        const int8x16_t q0 = vld1q_s8(w[i].qs);
+        const int8x16_t q1 = vld1q_s8(w[i].qs + 16);
+        const float* xb = x + i * kQK;
+        const float32x4_t d4 = vdupq_n_f32(fp16_to_fp32(w[i].d));
+
+        const int16x8_t q0l = vmovl_s8(vget_low_s8(q0));
+        const int16x8_t q0h = vmovl_s8(vget_high_s8(q0));
+        const int16x8_t q1l = vmovl_s8(vget_low_s8(q1));
+        const int16x8_t q1h = vmovl_s8(vget_high_s8(q1));
+
+        float32x4_t s = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0l))), vld1q_f32(xb));
+        s = vmlaq_f32(s, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0l))), vld1q_f32(xb + 4));
+        s = vmlaq_f32(s, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0h))), vld1q_f32(xb + 8));
+        s = vmlaq_f32(s, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0h))), vld1q_f32(xb + 12));
+        s = vmlaq_f32(s, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1l))), vld1q_f32(xb + 16));
+        s = vmlaq_f32(s, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1l))), vld1q_f32(xb + 20));
+        s = vmlaq_f32(s, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1h))), vld1q_f32(xb + 24));
+        s = vmlaq_f32(s, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1h))), vld1q_f32(xb + 28));
+
+        acc = vmlaq_f32(acc, s, d4);
+    }
+    return omni_hadd_f32x4(acc);
+}
+#endif
+
+float vec_dot_q4_0(const block_q4_0* w, const float* x, int64_t n) {
+#if defined(OMNI_NEON)
+    if (!g_force_scalar) return vec_dot_q4_0_neon(w, x, n);
+#elif defined(__AVX2__)
+    if (!g_force_scalar) return vec_dot_q4_0_avx2(w, x, n);
+#endif
+    return vec_dot_q4_0_scalar(w, x, n);
+}
+
+static float vec_dot_q4_0_scalar(const block_q4_0* w, const float* x, int64_t n) {
     const int64_t nb = n / kQK;
     float sum = 0.0f;
     for (int64_t i = 0; i < nb; ++i) {
@@ -160,7 +261,6 @@ float vec_dot_q4_0(const block_q4_0* w, const float* x, int64_t n) {
         sum += acc;
     }
     return sum;
-#endif
 }
 
 #if defined(__AVX2__)
@@ -196,9 +296,15 @@ static float vec_dot_q8_0_avx2(const block_q8_0* w, const float* x, int64_t n) {
 #endif
 
 float vec_dot_q8_0(const block_q8_0* w, const float* x, int64_t n) {
-#if defined(__AVX2__)
-    return vec_dot_q8_0_avx2(w, x, n);
-#else
+#if defined(OMNI_NEON)
+    if (!g_force_scalar) return vec_dot_q8_0_neon(w, x, n);
+#elif defined(__AVX2__)
+    if (!g_force_scalar) return vec_dot_q8_0_avx2(w, x, n);
+#endif
+    return vec_dot_q8_0_scalar(w, x, n);
+}
+
+static float vec_dot_q8_0_scalar(const block_q8_0* w, const float* x, int64_t n) {
     const int64_t nb = n / kQK;
     float sum = 0.0f;
     for (int64_t i = 0; i < nb; ++i) {
@@ -210,7 +316,6 @@ float vec_dot_q8_0(const block_q8_0* w, const float* x, int64_t n) {
         sum += acc * d;
     }
     return sum;
-#endif
 }
 
 #if defined(__AVX2__)
@@ -281,6 +386,46 @@ static void matmul_q4_0_4rows(const block_q4_0* w, int64_t n_rows, int64_t n_col
     }
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// 运行时自检：向量内核 vs 标量内核的数值对拍。
+//
+// 为什么必须有：NEON 代码只可能在开发机上交叉编译，真正的执行发生在用户手机上。
+// 与其祈祷对齐，不如在 load 时用一组确定性数据对拍一次；对不上就永久退回标量
+// （慢但正确），并把结论写进日志。
+// ---------------------------------------------------------------------------
+bool omni_simd_selfcheck(std::string* detail) {
+    block_q4_0 w4[2]{};
+    block_q8_0 w8[2]{};
+    float x[kQK * 2];
+    for (int i = 0; i < kQK * 2; ++i) x[i] = std::sin(0.37f * static_cast<float>(i)) * 0.5f;
+    for (int b = 0; b < 2; ++b) {
+        w4[b].d = fp32_to_fp16(0.05f + 0.01f * static_cast<float>(b));
+        w8[b].d = fp32_to_fp16(0.02f + 0.005f * static_cast<float>(b));
+        for (int j = 0; j < 16; ++j) {
+            const int lo = (j * 7 + b * 3) & 0x0F;
+            const int hi = (j * 5 + b * 5) & 0x0F;
+            w4[b].qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+        for (int j = 0; j < 32; ++j) w8[b].qs[j] = static_cast<int8_t>((j * 11 + b) % 251 - 125);
+    }
+    const float a4 = vec_dot_q4_0(w4, x, 2 * kQK);
+    const float s4 = vec_dot_q4_0_scalar(w4, x, 2 * kQK);
+    const float a8 = vec_dot_q8_0(w8, x, 2 * kQK);
+    const float s8 = vec_dot_q8_0_scalar(w8, x, 2 * kQK);
+    const float tol = 1e-3f * (1.0f + std::fabs(s4) + std::fabs(s8));
+    const bool ok = std::fabs(a4 - s4) < tol && std::fabs(a8 - s8) < tol;
+    if (!ok) g_force_scalar = true;
+    if (detail) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "simd selfcheck %s: q4 %.6f vs %.6f, q8 %.6f vs %.6f%s",
+                      ok ? "PASS" : "FAIL", a4, s4, a8, s8,
+                      ok ? "" : " -> 已退回标量内核");
+        *detail = buf;
+    }
+    return ok;
+}
 
 void matmul_q4_0(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
                  const float* x, float* y) {

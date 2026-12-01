@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include "omni/omni_ops.h"
@@ -35,6 +36,15 @@ bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
     vocab_size_ = static_cast<int>(h.vocab_size);
     rope_theta_ = h.rope_theta;
     max_tokens_ = max_tokens;
+
+    // 向量内核自检：NEON/AVX2 在本机是否算出正确的值（对不上就退回标量）
+    {
+        std::string simd_detail;
+        const bool simd_ok = omni_simd_selfcheck(&simd_detail);
+        // 诊断信息走 stderr：stdout 留给数据（logits / IDS），脚本解析才不会被污染
+        if (verbose_) std::fprintf(stderr, "[omni] %s\n", simd_detail.c_str());
+        (void)simd_ok;
+    }
 
     pool_ = std::make_unique<ThreadPool>(n_threads, true);   // 注意：这里会绑定大核
     kv_.init(n_layer_, n_kv_head_, head_dim_, max_tokens_);
@@ -372,12 +382,14 @@ bool Qwen2Runner::forward(int32_t token, int pos, std::vector<float>* logits) {
     return true;
 }
 
-bool Qwen2Runner::prefill(const int32_t* tokens, int n_tokens, std::vector<float>* logits) {
+bool Qwen2Runner::prefill(const int32_t* tokens, int n_tokens, std::vector<float>* logits,
+                         int start_pos) {
     const double t0 = now_ms();
     if (n_tokens <= 0) return false;
+    if (start_pos < 0 || start_pos > n_tokens) return false;
 
     // 按 batch_cap_ 分块跑：一次 T 个 token，权重只读一遍
-    int done = 0;
+    int done = start_pos;
     while (done < n_tokens) {
         const int T = std::min(batch_cap_, n_tokens - done);
         // 1. 词嵌入（逐 token 查表；q8/q4 都要反量化到 bx_）
@@ -418,7 +430,7 @@ bool Qwen2Runner::prefill(const int32_t* tokens, int n_tokens, std::vector<float
     }
 
     stats_.prefill_ms = now_ms() - t0;
-    stats_.prefill_tokens = n_tokens;
+    stats_.prefill_tokens = n_tokens - start_pos;
     stats_.kv_pages_peak = kv_.pages_peak();
     return true;
 }

@@ -175,6 +175,34 @@ int cmd_gen(omni::Qwen2Runner& runner, const std::string& csv, int max_tokens, f
     return 0;
 }
 
+// 会话模式：验证"TTFT 只与新增 token 相关"（真机报告 §3.3 的待验证项）。
+//   omni_cli session MODEL prefix_len new_len
+// 第一步冷启动 prefill prefix 个 token；第二步 reset(keep=prefix) 后只算 new 个 token。
+int cmd_session(omni::Qwen2Runner& runner, int prefix_len, int new_len) {
+    const int vocab = runner.vocab_size();
+    std::vector<int32_t> ids(static_cast<size_t>(prefix_len + new_len));
+    for (int i = 0; i < prefix_len + new_len; ++i) {
+        ids[static_cast<size_t>(i)] = (i * 7 + 11) % vocab;
+    }
+    std::vector<float> logits;
+
+    const double t0 = now_ms();
+    if (!runner.prefill(ids.data(), prefix_len, &logits)) return 1;
+    const double cold_ms = now_ms() - t0;
+
+    runner.reset(prefix_len);                    // 保留前 prefix 个位置的 KV 页
+    const double t1 = now_ms();
+    if (!runner.prefill(ids.data(), prefix_len + new_len, &logits, prefix_len)) return 1;
+    const double inc_ms = now_ms() - t1;
+
+    std::printf("{\"prefix\": %d, \"new_tokens\": %d, \"cold_prefill_ms\": %.1f, "
+                "\"incremental_ms\": %.1f, \"per_new_token_ms\": %.1f, "
+                "\"cold_per_token_ms\": %.1f, \"kv_pages\": %d}\n",
+                prefix_len, new_len, cold_ms, inc_ms, inc_ms / new_len, cold_ms / prefix_len,
+                runner.stats().kv_pages_peak);
+    return 0;
+}
+
 int cmd_bench(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens) {
     std::vector<int32_t> ids(static_cast<size_t>(prefill_tokens));
     for (int i = 0; i < prefill_tokens; ++i) ids[static_cast<size_t>(i)] = (i * 7) % runner.vocab_size();
@@ -208,7 +236,8 @@ int main(int argc, char** argv) {
         std::printf("usage:\n  omni_cli info   MODEL.omniex\n"
                     "  omni_cli run    MODEL.omniex \"text\" [max_tokens]\n"
                     "  omni_cli bench  MODEL.omniex [prefill] [decode]\n"
-                    "  omni_cli logits MODEL.omniex [token_id ...]\n");
+                    "  omni_cli logits  MODEL.omniex [token_id ...]\n"
+                    "  omni_cli session MODEL.omniex [prefix] [new]   # 验证 KV 前缀复用\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -243,6 +272,11 @@ int main(int argc, char** argv) {
         const int max_tokens = argc > 4 ? std::atoi(argv[4]) : 16;
         const float temp = argc > 5 ? static_cast<float>(std::atof(argv[5])) : 0.0f;
         return cmd_gen(runner, csv, max_tokens, temp);
+    }
+    if (cmd == "session") {
+        const int p = argc > 3 ? std::atoi(argv[3]) : 32;
+        const int n = argc > 4 ? std::atoi(argv[4]) : 8;
+        return cmd_session(runner, p, n);
     }
     if (cmd == "bench") {
         const int pre = argc > 3 ? std::atoi(argv[3]) : 32;

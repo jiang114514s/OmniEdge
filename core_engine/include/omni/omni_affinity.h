@@ -18,8 +18,13 @@ struct CoreTopology {
 };
 
 // 读取 /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq 判定大小核；
-// 读不到（部分 Windows/容器环境）时退化为"核心数 - 1"均分策略。
+// 读不到（部分 Windows/容器环境）时退化为"全部核参与"。
 CoreTopology detect_topology();
+
+// 纯函数：给每个 CPU 的 max_freq(kHz)（0 表示未知），返回"性能核"下标（按频率降序）。
+// 单独拎出来是为了能在没有真机的情况下单测 —— 真机上踩过的坑（3.187 vs 2.803 GHz
+// 被固定 90% 阈值切开，big_cores 只剩 1 个）就是靠这个函数复现并锁住的。
+std::vector<int> select_performance_cores(const std::vector<int>& freqs_khz);
 
 // 把当前线程绑到指定核心；失败返回 false（不抛异常，调用方打印日志即可）。
 bool bind_current_thread(int core_id);

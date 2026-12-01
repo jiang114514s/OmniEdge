@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 
+#include "omni/omni_affinity.h"
 #include "omni/omni_kv_cache.h"
 #include "omni/omni_ops.h"
 #include "omni/omni_thread_pool.h"
@@ -109,6 +110,36 @@ int main() {
     kv.reset(128);
     check(kv.k_ptr(0, 200) == nullptr && kv.k_ptr(0, 10) != nullptr, "reset 保留前缀页");
     check(kv.k_ptr(1, 10) == nullptr, "未写入的层返回 nullptr（不野指针）");
+
+    // ---- 6.4 向量内核自检（x86=AVX2, ARM=NEON；对不上会自动退回标量）
+    {
+        std::string detail;
+        const bool ok = omni::omni_simd_selfcheck(&detail);
+        std::printf("     %s\n", detail.c_str());
+        check(ok, "向量内核与标量内核数值一致（自检）");
+    }
+
+    // ---- 6.5 大核选择：真机踩坑的回归（SM8550 三档频率）
+    {
+        // OnePlus PKG110 / SM8550：cpu0-2=2016MHz, cpu3-6=2803MHz, cpu7=3187MHz
+        const std::vector<int> sm8550 = {2016000, 2016000, 2016000, 2803200,
+                                         2803200, 2803200, 2803200, 3187200};
+        const std::vector<int> picked = omni::select_performance_cores(sm8550);
+        // 旧实现（90% 硬阈值）只会留下 cpu7；正确结果是 3、4、5、6、7 五颗
+        bool has_all = picked.size() == 5;
+        for (int want : {3, 4, 5, 6, 7}) {
+            if (std::find(picked.begin(), picked.end(), want) == picked.end()) has_all = false;
+        }
+        check(has_all, "大核选择：SM8550 三档频率 -> [7,3,4,5,6]");
+        check(!picked.empty() && picked.front() == 7, "大核按频率降序（最高频在最前）");
+
+        // 单一频率（例如桌面/模拟器）：全部核都算大核
+        const std::vector<int> flat = {2000000, 2000000, 2000000, 2000000};
+        check(omni::select_performance_cores(flat).size() == 4, "同频机器：全部核入选");
+
+        // 频率全读不到：返回空，由 detect_topology 走"全部核参与"的兜底
+        check(omni::select_performance_cores({0, 0, 0}).empty(), "频率全未知：返回空交给兜底");
+    }
 
     // ---- 7. Arena
     {
