@@ -60,9 +60,14 @@ def owner() -> str:
 
 
 def tags() -> list:
+    """拉全部 release。
+
+    注意：失败时**不能**返回空列表 —— 否则计数会从 1 重来，拿已存在的 tag 去建 release，
+    直接 422 already_exists（真实踩过）。
+    """
     st, data = gh("GET", "/repos/%s/%s/releases?per_page=100" % (owner(), REPO))
     if st != 200:
-        return []
+        raise SystemExit("拉取 release 列表失败（%s）：%s" % (st, data))
     return data
 
 
@@ -118,11 +123,15 @@ def cmd_dev() -> int:
     rels = tags()
     official = [r for r in rels if not r.get("prerelease")]
     target = suggest_next(official)                    # e.g. v0.10.0
+    existing = {r["tag_name"] for r in rels}
     n = 1
     for r in rels:
         p = parse(r["tag_name"])
         if p and p["dev"] and "v%d.%d.0-dev." % (p["major"], p["minor"]) == target:
             n = max(n, p["dev"] + 1)
+    # 双保险：算出的 tag 若已存在（上次发布只成功一半就会出现），继续往后挪
+    while ("%s-dev.%d" % (target, n)) in existing:
+        n += 1
     tag = "%s-dev.%d" % (target, n)
     print("发开发版:", tag)
 
