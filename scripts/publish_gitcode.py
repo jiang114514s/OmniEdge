@@ -130,9 +130,11 @@ def main() -> int:
             marker = "## [" + args.tag.lstrip("v") + "]"
             idx = text.find(marker)
             notes = text[idx:] if idx >= 0 else text
+        # 开发版要标成 prerelease（GitHub 那边是 --prerelease，这里保持一致）
+        is_dev = "-dev." in args.tag
         st, rel_res = cli.call("POST", repo_path + "/releases", {
             "tag_name": args.tag, "name": args.title or args.tag,
-            "body": notes, "target_commitish": args.branch, "prerelease": False})
+            "body": notes, "target_commitish": args.branch, "prerelease": is_dev})
         print("release:", st, str(rel_res)[:200])
     return 0 if failed == 0 else 1
 

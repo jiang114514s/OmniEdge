@@ -209,6 +209,49 @@ int cmd_session(omni::Qwen2Runner& runner, int prefix_len, int new_len) {
     return 0;
 }
 
+// 多次重复取中位数：这台机器上"后台跑个下载就会慢 2 倍"，单次测量不可信。
+// 输出仍是单行 JSON，额外给出 min/median/max，方便直接贴进 benchmark 表。
+int cmd_bench_repeat(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens,
+                     int repeat) {
+    std::vector<double> tps, pre;
+    for (int i = 0; i < repeat; ++i) {
+        runner.reset(0);
+        std::vector<int32_t> ids(static_cast<size_t>(prefill_tokens));
+        for (int k = 0; k < prefill_tokens; ++k) {
+            ids[static_cast<size_t>(k)] = (k * 7 + 3) % runner.vocab_size();
+        }
+        std::vector<float> logits;
+        const double t0 = now_ms();
+        if (!runner.prefill(ids.data(), prefill_tokens, &logits)) return 1;
+        pre.push_back(now_ms() - t0);
+
+        int pos = prefill_tokens;
+        const double t1 = now_ms();
+        for (int k = 0; k < decode_tokens; ++k) {
+            int best = 0;
+            for (int v = 1; v < runner.vocab_size(); ++v) {
+                if (logits[v] > logits[best]) best = v;
+            }
+            if (!runner.decode(best, pos++, &logits)) break;
+        }
+        const double dt = now_ms() - t1;
+        tps.push_back(decode_tokens * 1000.0 / dt);
+    }
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::sort(tps.begin(), tps.end());
+    std::sort(pre.begin(), pre.end());
+    std::printf("{\"prefill_tokens\": %d, \"decode_tokens\": %d, \"repeat\": %d, "
+                "\"prefill_ms_min\": %.1f, \"prefill_ms_median\": %.1f, "
+                "\"tok_per_sec_min\": %.2f, \"tok_per_sec_median\": %.2f, "
+                "\"tok_per_sec_max\": %.2f, \"threads\": %d}\n",
+                prefill_tokens, decode_tokens, repeat, pre.front(), median(pre),
+                tps.front(), median(tps), tps.back(), runner.n_threads());
+    return 0;
+}
+
 int cmd_bench(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens) {
     std::vector<int32_t> ids(static_cast<size_t>(prefill_tokens));
     for (int i = 0; i < prefill_tokens; ++i) ids[static_cast<size_t>(i)] = (i * 7) % runner.vocab_size();
@@ -243,7 +286,8 @@ int main(int argc, char** argv) {
                     "  omni_cli run    MODEL.omniex \"text\" [max_tokens]\n"
                     "  omni_cli bench  MODEL.omniex [prefill] [decode]\n"
                     "  omni_cli logits  MODEL.omniex [token_id ...]\n"
-                    "  omni_cli session MODEL.omniex [prefix] [new]   # 验证 KV 前缀复用\n");
+                    "  omni_cli session MODEL.omniex [prefix] [new]   # 验证 KV 前缀复用\n"
+                    "  omni_cli bench-median MODEL [pre] [dec] [n]    # 多次取中位数（推荐）\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -317,9 +361,13 @@ int main(int argc, char** argv) {
         const int n = argc > 4 ? std::atoi(argv[4]) : 8;
         return cmd_session(runner, p, n);
     }
-    if (cmd == "bench") {
+    if (cmd == "bench" || cmd == "bench-median") {
         const int pre = argc > 3 ? std::atoi(argv[3]) : 32;
         const int dec = argc > 4 ? std::atoi(argv[4]) : 64;
+        if (cmd == "bench-median") {
+            const int rep = argc > 5 ? std::atoi(argv[5]) : 5;
+            return cmd_bench_repeat(runner, pre, dec, rep < 1 ? 1 : rep);
+        }
         return cmd_bench(runner, pre, dec);
     }
     std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());

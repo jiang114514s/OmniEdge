@@ -489,7 +489,9 @@ bool Qwen2Runner::forward(int32_t token, int pos, std::vector<float>* logits) {
         std::memcpy(x_, p, sizeof(float) * static_cast<size_t>(cols));
     }
 
-    // 按层预取（冷启动时把缺页摊到每层开头，而不是撞在第一步上）
+    // 按层预取。注意：试过"提前一层预取下一层的 ffn_gate"，实测 decode 14.1 → 13.1 tok/s，
+    // 反而更慢（madvise(WILLNEED) 把还没用的页拉进来，挤掉了当前层的缓存）。
+    // 所以只预取**当前层**的 attn_q —— 这里保留的是一个被量过的决定，不是"看起来合理"。
     for (int l = 0; l < n_layer_; ++l) {
         file_.prefetch(layer_w_[static_cast<size_t>(l) * kLayerTensors + kAttnQ]);
         layer_forward(l, pos);

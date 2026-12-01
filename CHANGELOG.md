@@ -2,6 +2,34 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.10.0-dev.2] - 2026-12-01
+
+### Added
+
+- `omni_cli bench-median MODEL pre dec n`：多次重复取**中位数**并给出 min/max。
+  起因：同一二进制连续 5 次 decode 是 13.09 / 13.47 / 13.63，而文档里贴的是某次 14.1。
+  以后对外只报中位数。
+
+### Fixed
+
+- **GitCode 的 dev 版本没被标成 prerelease**（写死了 `prerelease: False`）：现在按 `-dev.` 自动判断。
+- 历史遗留：`v0.1.0` 当初被标成 prerelease，已改回正式版（政策要求正式版不带 prerelease）。
+
+### 负结果（三条，都写进 docs/real-model.md）
+
+| 尝试 | 结果 |
+|---|---|
+| kernel 内 `_mm_prefetch` 提前 4 block | 无收益，回滚 |
+| 提前一层预取 `ffn_gate` | 14.1 → 13.1 tok/s，回滚 |
+| embed 用 q4_0（-68 MB） | 不提速，且答错"量化"定义，不采纳 |
+
+### 数字修正
+
+| 项 | 旧 | 新（中位数） |
+|---|---:|---:|
+| decode | 14.1 tok/s（单次最优） | **13.47 tok/s**（5 次中位数） |
+| prefill 32 tok | 1206 ms（单次） | **1205 ms**（中位数） |
+
 ## [0.10.0-dev.1] - 2026-12-01
 
 > 从这一版开始执行 [`docs/release-policy.md`](docs/release-policy.md)：

@@ -177,7 +177,29 @@ for each weight row:
 
 prefill 基本不变（1206~1335 ms，噪声内）—— 因为 prefill 走的是批量路径，本来就只有 2 次派发。
 
-### 3.2.2 批大小扫（32 token prefill，OMNI_BATCH）
+### 3.2.2 单次测量不可信：改用中位数（v0.10 dev.2）
+
+同一份二进制、同一台机器，连续 5 次的 decode 是 **13.09 / 13.47 / 13.63** tok/s（min/median/max），
+而之前贴的是"某一次跑到 14.1"。差 5% —— 这就是为什么现在 CLI 提供：
+
+```bash
+./omni_cli bench-median qwen05.omniex 32 32 5
+{"prefill_tokens": 32, "decode_tokens": 32, "repeat": 5,
+ "prefill_ms_min": 1170.3, "prefill_ms_median": 1205.0,
+ "tok_per_sec_min": 13.09, "tok_per_sec_median": 13.47, "tok_per_sec_max": 13.63, "threads": 4}
+```
+
+**以后所有对外数字都取中位数**，单次最优值不再出现在文档里。
+
+再补两个"做了但没采纳"的负结果，免得后人重踩：
+
+| 尝试 | 实测 | 结论 |
+|---|---|---|
+| 8 行 kernel 内 `_mm_prefetch` 提前 4 个 block | 13.5~14.1（对照 14.0~14.1） | 无收益，回滚 |
+| 算第 l 层时预取第 l+1 层 `ffn_gate` | **13.0~13.2**（变慢） | `madvise(WILLNEED)` 挤掉当前层缓存，回滚 |
+| embed 改 q4_0（351 → 283 MB） | 13.8~14.1（无提升），且答错"量化"定义 | 不采纳：解包开销吃掉带宽收益 |
+
+### 3.2.3 批大小扫（32 token prefill，OMNI_BATCH）
 
 | batch | prefill ms |
 |---:|---:|
