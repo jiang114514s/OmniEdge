@@ -251,10 +251,17 @@ int main(int argc, char** argv) {
         const int v = std::atoi(env);
         if (v > 0) threads = v;
     }
+    // OMNI_BATCH 可覆盖 prefill 批大小（默认 64）：用来量"批更大是否还划算"
+    int batch = 64;
+    if (const char* env = std::getenv("OMNI_BATCH")) {
+        const int v = std::atoi(env);
+        if (v > 0) batch = v;
+    }
     if (!runner.load(path, threads, 4096, &err)) {
         std::fprintf(stderr, "load failed: %s\n", err.c_str());
         return 1;
     }
+    runner.set_batch_cap(batch);
     if (cmd == "info") return cmd_info(runner);
     if (cmd == "run") {
         const std::string prompt = argc > 3 ? argv[3] : "hello";

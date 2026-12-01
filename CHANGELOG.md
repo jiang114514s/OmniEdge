@@ -2,6 +2,36 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.8.0] - 2026-12-01
+
+主题：**融合 kernel，把 prefill 再砍一半；同时统一测量口径。**
+
+### Added
+
+- **融合多 token kernel**（`matmul_batch_q4_avx2`）：每个 32 权重的 block 只解包一次，
+  立刻与 T 个 token 的激活做 FMA，中间不落 rowbuf。省掉每行 896 个 float 的写+读。
+- `OMNI_BATCH` / `set_batch_cap()`：prefill 批大小可调（上限 `kBatchAlloc=128`，硬约束）。
+- `docs/real-model.md` §3.2.1/§3.2.2：融合 kernel 与批大小扫描的完整数据。
+
+### Fixed
+
+- `set_batch_cap()` 之前不检查缓冲上限：把 batch 设成 128（缓冲按 64 分配）会写出界直接跑飞。
+  现在有硬上限并在 `load()` 里按 `kBatchAlloc` 一次性分配。
+
+### 实测（真实 Qwen2.5-0.5B，桌面 4 线程，空载、连续测量）
+
+| 配置 | prefill 32 tok | decode |
+|---|---:|---:|
+| 纯标量 | 5286 ms | 3.63 tok/s |
+| AVX2 + 融合批量（当前） | **1245 ms** | **12.8 tok/s** |
+| 提升 | **4.2×** | **3.5×** |
+
+### Docs（重要）
+
+- 记录并修正了测量污染：早期 "1.60 tok/s / 20.8 s" 是在后台跑发布/下载任务时测的，
+  空载重测标量为 3.63 tok/s。`docs/real-model.md` 新增 §3.0「测量纪律」，
+  并注明本页所有对比数据都来自同一台机器、连续、空载测量。
+
 ## [0.7.1] - 2026-12-01
 
 ### Added

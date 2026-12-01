@@ -53,6 +53,18 @@ public:
 
     void reset(int keep_prefix = 0) { kv_.reset(keep_prefix); }
 
+    // prefill 的批大小：一次算多少个 token（权重读一遍服务它们）。
+    // 越大越省带宽，但激活缓冲内存也越大（O(batch × ffn_dim)）。
+    // 注意：缓冲区在 load() 时按 kBatchAlloc 一次性分配，set_batch_cap 只能在此范围内调，
+    // 否则会写出界（v0.8 开发时真踩过：把 batch 设成 128 直接跑飞）。
+    static constexpr int kBatchAlloc = 128;
+    void set_batch_cap(int cap) {
+        if (cap < 1) cap = 1;
+        if (cap > kBatchAlloc) cap = kBatchAlloc;
+        batch_cap_ = cap;
+    }
+    int batch_cap() const { return batch_cap_; }
+
     int vocab_size() const { return vocab_size_; }
     int n_threads() const { return pool_ ? pool_->size() : 1; }
     const RunStats& stats() const { return stats_; }
@@ -74,7 +86,7 @@ private:
                       int64_t T, int64_t rows, int64_t cols) const;
     void layer_forward_batch(int layer, int base_pos, int T);
     bool verbose_ = true;
-    int batch_cap_ = 64;
+    int batch_cap_ = 32;      // 默认值；上限见 kBatchAlloc
     std::vector<float> bx_, bxn_, bq_, bk_, bv_, battn_, bproj_, bg_, bu_, bffn_;
 
     OmniFile file_;

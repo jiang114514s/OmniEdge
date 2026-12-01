@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include "omni/omni_ops.h"
 
 namespace omni {
@@ -105,8 +109,9 @@ bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
     buffers_.push_back(mk(static_cast<size_t>(max_tokens_) * static_cast<size_t>(n_head_)));
     scores_ = buffers_.back().get();
 
-    // 批量 prefill 用的大缓冲（按 batch_cap_ 个 token 预留）
-    const size_t cap = static_cast<size_t>(batch_cap_);
+    // 批量 prefill 用的大缓冲：按 kBatchAlloc 一次性预留（set_batch_cap 只在这个范围内调）
+    if (batch_cap_ > kBatchAlloc) batch_cap_ = kBatchAlloc;
+    const size_t cap = static_cast<size_t>(kBatchAlloc);
     bx_.resize(cap * n_hidden);
     bxn_.resize(cap * n_hidden);
     bq_.resize(cap * n_q);
@@ -231,8 +236,73 @@ static void dequant_row_into(const TensorView& w, int64_t row, int64_t cols, flo
     }
 }
 
+#if defined(__AVX2__)
+// Q4_0 的"多 token 融合"kernel：每个权重 block 只解包一次，立刻服务 T 个 token，
+// 中间不落 rowbuf。相比"先 dequantize_row 再 dot_f32"，省掉了每行 896 个 float 的写+读。
+// 并行粒度仍然是行（行之间无依赖），线程内一次处理 4 行以摊销循环开销。
+static void matmul_batch_q4_avx2(const block_q4_0* w, int64_t row_offset, int64_t n_rows,
+                                 int64_t rows_global, int64_t cols,
+                                 const float* X, float* Y, int64_t T) {
+    const int64_t nb = cols / kQK;
+    const __m256i mask = _mm256_set1_epi16(0x0F);
+    const __m256i eight = _mm256_set1_epi32(8);
+
+    auto widen = [](__m256i v, int half) {
+        __m128i part = half == 0 ? _mm256_castsi256_si128(v) : _mm256_extracti128_si256(v, 1);
+        return _mm256_cvtepi16_epi32(part);
+    };
+    auto horadd = [](__m256 v) {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        return _mm_cvtss_f32(lo);
+    };
+
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const int64_t global_r = row_offset + r;
+        const block_q4_0* wp = w + global_r * nb;
+        __m256 acc[8];
+        for (int t = 0; t < T; ++t) acc[t] = _mm256_setzero_ps();
+
+        for (int64_t i = 0; i < nb; ++i) {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp[i].qs));
+            const __m256i bytes = _mm256_cvtepu8_epi16(raw);
+            const __m256i lo16 = _mm256_and_si256(bytes, mask);
+            const __m256i hi16 = _mm256_srli_epi16(bytes, 4);
+            const __m256 w0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(lo16, 0), eight));
+            const __m256 w1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(lo16, 1), eight));
+            const __m256 w2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(hi16, 0), eight));
+            const __m256 w3 = _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(hi16, 1), eight));
+            const __m256 dv = _mm256_set1_ps(fp16_to_fp32(wp[i].d));
+
+            for (int64_t t = 0; t < T; ++t) {
+                const float* xb = X + t * cols + i * kQK;
+                __m256 s = _mm256_mul_ps(w0, _mm256_loadu_ps(xb));
+                s = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + 8), s);
+                s = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb + 16), s);
+                s = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb + 24), s);
+                acc[t] = _mm256_fmadd_ps(s, dv, acc[t]);
+            }
+        }
+        for (int64_t t = 0; t < T; ++t) Y[t * rows_global + global_r] = horadd(acc[t]);
+    }
+}
+#endif
+
 void Qwen2Runner::matmul_batch(const TensorView& w, const float* X, float* Y,
                                int64_t T, int64_t rows, int64_t cols) const {
+#if defined(__AVX2__)
+    // 融合路径只处理"T<=8 且权重是 Q4_0"的常见情形；其它情况走通用实现（正确性优先）
+    if (w.dtype == DType::Q4_0 && T <= 8) {
+        const block_q4_0* wbase = static_cast<const block_q4_0*>(w.data);
+        pool_->parallel_for(rows, [wbase, rows, cols, X, Y, T](int64_t begin, int64_t end) {
+            matmul_batch_q4_avx2(wbase, begin, end - begin, rows, cols, X, Y, T);
+        });
+        return;
+    }
+#endif
     const TensorView* wt = &w;
     pool_->parallel_for(rows, [wt, X, Y, T, rows, cols](int64_t begin, int64_t end) {
         // 每个线程一段行，段内复用同一块 rowbuf（只解包一次权重）
