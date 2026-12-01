@@ -102,7 +102,9 @@ private:
     std::unique_ptr<HybridExecutor> hybrid_;
     int out_w_handle_ = -1;
     bool verbose_ = true;
-    int batch_cap_ = 32;      // 默认值；上限见 kBatchAlloc
+    // 默认 8：融合 kernel 只覆盖 T<=8，超过就掉到通用路径。
+    // 实测（128 token prefill，3 次中位数）：batch 8 = 33.0 ms/token，batch 32 = 37.7 ms/token。
+    int batch_cap_ = 8;       // 上限见 kBatchAlloc
     std::vector<float> bx_, bxn_, bq_, bk_, bv_, battn_, bproj_, bg_, bu_, bffn_;
 
     OmniFile file_;

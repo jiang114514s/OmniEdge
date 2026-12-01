@@ -2,6 +2,27 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.10.0-dev.5] - 2026-12-01
+
+### Changed
+
+- **prefill 默认 batch 从 32 改成 8**：融合 kernel 只覆盖 T≤8，超过就掉到通用路径。
+  128 token prefill 实测中位数 **33.0 → 37.7 ms/token 反向对比**，改成 8 后快 **12%**。
+- decode attention 从 4 趟（算分 → max → exp/求和 → 归一化）压成 **2 趟**
+  （算分并记 max → exp+累加 V+累加分母）。代码更短，长上下文不再多扫两遍。
+
+### 实测（真实 0.5B，桌面 4 线程，3 次中位数）
+
+| 项 | dev.4 | **dev.5** |
+|---|---:|---:|
+| decode（32 ctx） | 13.47 tok/s | **14.07 tok/s** |
+| prefill 32 tok | 1205 ms | **1157 ms** |
+| decode（256 ctx） | 12.25 tok/s | 12.23 tok/s（无变化） |
+
+256 上下文没变化是**预期**：attention 只占每 token 计算量的 ~1%
+（24 层 × 14 头 × 256 位置 × 64 维 ≈ 5.5M MAC，而权重矩阵乘是 ~500M MAC）。
+所以这条优化的价值在代码路径（少两趟遍历），不在当前数字上 —— 记下来免得自欺。
+
 ## [0.10.0-dev.4] - 2026-12-01
 
 ### Added

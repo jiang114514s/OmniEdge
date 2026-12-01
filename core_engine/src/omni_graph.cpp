@@ -164,23 +164,31 @@ void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
     float* attn = battn_.data();
     for (int t = 0; t < T; ++t) {
         const int upto = base_pos + t;
-        const int n_pos = upto + 1;
+
         for (int h = 0; h < n_head_; ++h) {
             const int kvh = (n_kv_head_ > 0) ? (h * n_kv_head_ / n_head_) : 0;
             float* sc = scores_ + static_cast<size_t>(h) * static_cast<size_t>(max_tokens_);
             const float* qh = bq_.data() + t * Q + static_cast<int64_t>(h) * head_dim_;
+            float mx = -1e30f;
             for (int p = 0; p <= upto; ++p) {
                 const float* kt = kv_.k_ptr(layer, p) + static_cast<size_t>(kvh) * head_dim_;
-                sc[p] = dot_f32(qh, kt, head_dim_) * scale;
+                const float s = dot_f32(qh, kt, head_dim_) * scale;
+                sc[p] = s;
+                if (s > mx) mx = s;
             }
-            softmax_inplace(sc, n_pos);
             float* out = attn + t * Q + static_cast<int64_t>(h) * head_dim_;
             for (int64_t d = 0; d < head_dim_; ++d) out[d] = 0.0f;
+            float denom = 0.0f;
             for (int p = 0; p <= upto; ++p) {
+                const float w = std::exp(sc[p] - mx);
+                sc[p] = w;
+                denom += w;
                 const float* vt = kv_.v_ptr(layer, p) + static_cast<size_t>(kvh) * head_dim_;
-                const float w = sc[p];
                 for (int64_t d = 0; d < head_dim_; ++d) out[d] += w * vt[d];
             }
+            const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+            for (int64_t d = 0; d < head_dim_; ++d) out[d] *= inv;
+
         }
     }
 
@@ -424,7 +432,6 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
 
     // ---- 5. Attention：每个 head 独立，head 之间并行
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-    const int n_pos = pos + 1;
     const int64_t hd = head_dim_;
     float* attn = attn_;
     float* qv = q_;
@@ -437,18 +444,29 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
             const int kvh = (n_kv_head_ > 0) ? (h * n_kv_head_ / n_head_) : 0;
             const float* qh = qv + h * hd;
             float* sc = scores_base + static_cast<size_t>(h) * static_cast<size_t>(scores_stride);
+            // 两趟 attention（原来是 4 趟：算分 → 求 max → exp/求和 → 归一化）：
+            //   第 1 趟：算分数并顺手记录 max
+            //   第 2 趟：exp（用 max 稳定）+ 累加 V + 累加分母
+            // 省掉 softmax 的两次全量遍历，长上下文时收益随 pos 线性增长。
+            float mx = -1e30f;
             for (int t = 0; t <= pos; ++t) {
                 const float* kt = kvp->k_ptr(layer, t) + static_cast<size_t>(kvh) * hd;
-                sc[t] = dot_f32(qh, kt, hd) * scale;
+                const float s = dot_f32(qh, kt, hd) * scale;
+                sc[t] = s;
+                if (s > mx) mx = s;
             }
-            softmax_inplace(sc, n_pos);
             float* out = attn + h * hd;
             for (int64_t d = 0; d < hd; ++d) out[d] = 0.0f;
+            float denom = 0.0f;
             for (int t = 0; t <= pos; ++t) {
+                const float w = std::exp(sc[t] - mx);
+                sc[t] = w;
+                denom += w;
                 const float* vt = kvp->v_ptr(layer, t) + static_cast<size_t>(kvh) * hd;
-                const float w = sc[t];
                 for (int64_t d = 0; d < hd; ++d) out[d] += w * vt[d];
             }
+            const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+            for (int64_t d = 0; d < hd; ++d) out[d] *= inv;
         }
     });
 
