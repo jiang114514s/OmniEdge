@@ -1,5 +1,9 @@
 name: ci
 
+# 最小权限：CI 只读仓库内容，不接触任何 secret（见 SECURITY.md）
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]

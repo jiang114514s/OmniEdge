@@ -2,6 +2,29 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.10.0-dev.3] - 2026-12-01
+
+### Added
+
+- `SECURITY.md`：公开只读 / 写权限矩阵 / 分支保护 / 凭证策略 / CI 最小权限。
+- README 顶部加"访问权限"说明：不登录可读，改代码需 PR。
+
+### Changed
+
+- GitHub `main` 分支保护：`allow_force_pushes=false`、`allow_deletions=false`
+  （所有者仍可直推，保证发布脚本不受影响）。
+- CI 加 `permissions: contents: read`（最小权限，不接触 secret）。
+
+### 审计结果（实测）
+
+| 检查 | 结果 |
+|---|---|
+| 匿名读 GitHub / GitCode 仓库页 | 200 / 200 |
+| 匿名读 GitCode raw README | 200（正文可读） |
+| 匿名写 GitHub contents API | **401 被拒** |
+| 协作者列表 | 仅 `jiang114514s` |
+| 全仓扫描 `ghp_` / `PYP-` / 口令字串 | **0 命中** |
+
 ## [0.10.0-dev.2] - 2026-12-01
 
 ### Added
