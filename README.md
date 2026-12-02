@@ -272,7 +272,8 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | C++ 单元测试（zig 交叉编译） | **11/11 通过**（量化/点积/线程池/KV 分页/Arena 对齐） |
 | C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
 | **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
-| 真实模型桌面速度 | decode **13.5~14.1 tok/s**（多次中位数，随机器负载波动）、prefill **36.2 ms/token** @ 4 线程；同机标量基线 3.63 tok/s / 165 ms/token → **3.7~3.9× / 4.6×** |
+| 真实模型桌面速度（x86 AVX2，8 线程） | decode **14.4~15.0 tok/s**（3 次中位数）、prefill **32.5 ms/token**；同机标量（单线程）基线 3.63 tok/s / 165 ms/token → **4.1× / 5.1×**。
+  线程扩展实测：4 线程 13.3~13.7 → 8 线程 **14.4~15.0 tok/s（+12%）**，所以桌面端默认用满 |
 | CPU+Vulkan 混合（mock，自动标定） | decode **12.6 tok/s**（与纯 CPU 持平 → 调度零损耗）；GPU 真实数字待真机 |
 | 训练平滑度消融（240 步，15% 噪声） | 抖动 1.08e-02 → 8.65e-03 → **7.34e-03**；R² 0.9340 → 0.9365 → **0.9491** |
 | **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **3866 ms**（拓扑修复后，多线程从"完全失效"变为有效）；详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |

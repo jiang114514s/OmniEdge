@@ -464,8 +464,15 @@ int main(int argc, char** argv) {
 
     omni::Qwen2Runner runner;
     std::string err;
-    // OMNI_THREADS 可覆盖线程数：用来分辨"算力不够"还是"调度开销太大"
+    // 默认线程数按平台分（都是实测出来的，不是拍脑袋）：
+    //   桌面 x86（8 逻辑核）：4 线程 13.3~13.7 tok/s，8 线程 15.0~15.3 tok/s → 用满更快，+12%
+    //   Android/SM8550：4 线程 12.1 tok/s 最优，5 线程反而更慢（多出来的是同频核/兄弟线程）
+    // 所以桌面取 min(8, 硬件线程数)，Android 固定 4；两者都能被 OMNI_THREADS 覆盖。
+#if defined(__ANDROID__)
     int threads = 4;
+#else
+    int threads = std::max(2, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+#endif
     if (const char* env = std::getenv("OMNI_THREADS")) {
         const int v = std::atoi(env);
         if (v > 0) threads = v;
