@@ -25,6 +25,11 @@ android {
                 // -O3 + 关掉 FMA 重排：保证手机与 Colab 的 logits 一致
                 cppFlags += listOf("-std=c++17", "-O3", "-ffp-contract=off", "-fno-fast-math")
                 arguments += listOf("-DANDROID_STL=c++_shared")
+                // -PomniLlamaDir=/path/to/llama.cpp → 转成 CMake 的 OMNI_LLAMA_DIR
+                // （docs/android.md 里写了这个开关，但以前 gradle 侧根本没接线）
+                (project.findProperty("omniLlamaDir") as String?)?.let { dir ->
+                    arguments += "-DOMNI_LLAMA_DIR=$dir"
+                }
             }
         }
     }

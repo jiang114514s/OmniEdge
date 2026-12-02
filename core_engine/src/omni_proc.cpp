@@ -2,6 +2,7 @@
 #include "omni/omni_proc.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__linux__) || defined(__ANDROID__)

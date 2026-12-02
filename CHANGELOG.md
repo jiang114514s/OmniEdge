@@ -2,6 +2,39 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.3] - 2026-12-02
+
+### Fixed — Android 侧两个真实的"编不过 / 开关没接线"问题
+
+1. **Android 的 CMakeLists 少了三个源文件**。`android_app/.../CMakeLists.txt` 只列到
+   `omni_graph.cpp`，但 `omni_graph.cpp` 从 v0.9 起就 `new HybridExecutor`（需要 `omni_hybrid.cpp`
+   与 `omni_accel.cpp`），v0.11 又加了 `omni_proc.h`（RSS/缺页/落核）。也就是说：
+   **这份 APK 用 gradle 构建会缺符号**。三条源文件已补进 `add_library`。
+2. **`-PomniLlamaDir` 从来没接线**。`docs/android.md` 写了这个开关，CMake 侧也有
+   `OMNI_LLAMA_DIR` 分支，但 `app/build.gradle.kts` 没有任何地方读这个 property ——
+   传了等于没传。现在用 `findProperty("omniLlamaDir")` 转发成 `-DOMNI_LLAMA_DIR=...`。
+
+### Fixed — `omni_proc.cpp` 的 ARM 编译错误
+
+`std::strtoull` 少了 `<cstdlib>`：x86 上被别的头文件间接带进来所以能过，
+**aarch64 交叉编译直接报错**。这类"只在另一种架构上才暴露的缺失头文件"是交叉编译检查的唯一价值，
+所以每次改完都要跑一遍 `-target aarch64-linux-gnu` 的编译。
+
+### Changed — ARCHITECTURE 剩下三条
+
+| 原话 | 改成 |
+|---|---|
+| "Android 上 `sched_setaffinity` 对普通 App 可用（不需要 root）" | 保留结论，但标注**未在无 root 设备上验证**（本项目唯一真机是 KernelSU root 环境） |
+| "v0.4 目标是 in-place 训练" | **没实现**，而且 v0.4 这个版本号后来被"融合多 token prefill"占了 —— 版本号与内容都对不上，已在正文标注，in-place 仍在 roadmap 的 v0.4 一节里未开工 |
+| "`teacher_beta=0.99`，EMA 0.95" | CLI 默认是 `--teacher-beta 0.999` / `--ema-beta 0.98`；0.99/0.95 是 `--selftest` 内部配置。两条分开写 |
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| aarch64 交叉编译（`omni_proc`/`omni_affinity`/`omni_accel`/`omni_hybrid`/`omni_graph`/`omni_vk`） | 6/6 通过（修完 `<cstdlib>` 后） |
+| `test_ops` / `test_hybrid` | 19/19、29/29 |
+| 发版闸门 | `GATE_OK` |
 ## [0.11.0-dev.2] - 2026-12-02
 
 > 这一版是**文档对账版**：把 README / ARCHITECTURE / docs 里所有可验证的技术断言

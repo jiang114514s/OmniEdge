@@ -26,11 +26,20 @@ add_library(omni_jni SHARED
     ${OMNI_REPO_ROOT}/core_engine/src/omni_kv_cache.cpp
     ${OMNI_REPO_ROOT}/core_engine/src/omni_loader.cpp
     ${OMNI_REPO_ROOT}/core_engine/src/omni_graph.cpp
+    # 下面三个文件以前**漏了**：omni_graph.cpp 从 v0.9 起就 include 了 omni_hybrid.h
+    # 并 new HybridExecutor，v0.11 又加了 omni_proc.h（RSS/缺页/落核），
+    # 但 Android 这份 CMakeLists 只列到 omni_graph.cpp —— 真机 gradle 构建会缺符号。
+    ${OMNI_REPO_ROOT}/core_engine/src/omni_accel.cpp
+    ${OMNI_REPO_ROOT}/core_engine/src/omni_hybrid.cpp
+    ${OMNI_REPO_ROOT}/core_engine/src/omni_proc.cpp
 )
 
 target_include_directories(omni_jni PRIVATE
     ${OMNI_REPO_ROOT}/core_engine/include
 )
+
+# 没编 Vulkan 时 make_vulkan_backend() 返回 nullptr（omni_accel.cpp 里的 #if 分支），
+# 所以这里不需要 Vulkan 依赖；想开就加 -DOMNI_HAVE_VULKAN + 链接 vulkan。
 
 # NEON + 关掉 FMA 收缩：保证手机与 Colab 的 logits 逐位一致
 target_compile_options(omni_jni PRIVATE

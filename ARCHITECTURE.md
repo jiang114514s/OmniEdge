@@ -171,7 +171,12 @@ v0.4 目标是 **in-place 训练**：直接对 Q4 block 的 `d`（scale）做可
 `android_app/app/src/main/cpp/cpu_affinity.cpp`（**只把拓扑拼成字符串给 UI**，不做决策）。
 ```
 
-Android 上 `sched_setaffinity` 对普通 App 可用（不需要 root），但**不要动 governor** —— 那需要 root，且会被厂商省电策略回滚。
+`sched_setaffinity` **不需要 root**（这是内核允许的普通权限），但**不要动 governor** —— 那需要 root，
+且会被厂商省电策略回滚。
+
+> 诚实标注：本项目唯一的真机（OnePlus PKG110 / SM8550）当时是 **KernelSU root** 环境，
+> 所以"无 root 的普通 App 上绑定同样生效"这句**没有在无 root 设备上验证过**。
+> 代码本身只用 `sched_setaffinity`（不写 sysfs），因此不需要额外权限；但结论仍属"应当成立"，未实测。
 
 ### 5.2 mmap 零拷贝（`omni_jni.cpp: omni_load`）
 
@@ -245,7 +250,9 @@ L = w_ce  · CE(logits, labels)
   + w_mse · MSE(logits, teacher_logits)
 ```
 
-- `teacher` = 学生权重的 **EMA**（`θ_t = β·θ_t + (1-β)·θ`，默认 `teacher_beta=0.99`，见 `train_omni.py` 的 default 配置；loss 上报用的 EMA 是 0.95）。
+- `teacher` = 学生权重的 **EMA**（`θ_t = β·θ_t + (1-β)·θ`，默认值有两条**不同**的配置，别混：
+  **CLI 默认** `--teacher-beta 0.999`、`--ema-beta 0.98`；`--selftest` 内部用
+  `teacher_beta=0.99 / ema_beta=0.95`（玩具任务收敛快，滞后再大就看不出差别）。
   EMA 权重天然低方差，作为锚点可以压制单 batch 的标签噪声。
 - `w_kl` 从 0 线性升到目标值（`kl_ramp` 步）：前期让模型先学任务，后期再对齐平滑目标。
 - `MSE` 项在 logits 空间做正则，等价于对“过度自信”施加惩罚 —— softmax 的 logit 尺度越小，单样本梯度越温和，spike 越难发生。
