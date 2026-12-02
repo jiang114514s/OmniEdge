@@ -24,11 +24,13 @@
 #include <dirent.h>
 #endif
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "omni/omni_accel.h"
 #include "omni/omni_graph.h"
 #include "omni/omni_hybrid.h"
+#include "omni/omni_ops.h"
 
 namespace {
 
@@ -330,15 +332,131 @@ int cmd_bench(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens) 
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// kernel-bench：不加载模型，直接量内核本身。
+//
+// 存在的理由很具体：整数点积（Q4_0×Q8_0）在 x86 上实测不划算（docs/benchmark.md §7），
+// 但在 ARMv8.2 + dotprod 上理论上是 4×。这个结论只能在真机上定，所以给一条
+// 不依赖模型、不依赖 Python、一条命令就能跑完的对比，跑到手机上量完就知道该开哪个。
+//
+//   omni_cli kernel-bench                      # 默认 896/4864/151936
+//   omni_cli kernel-bench 896 4864 151936 5    # hidden ffn vocab reps
+// ---------------------------------------------------------------------------
+int cmd_kernel_bench(int argc, char** argv) {
+    const int64_t hidden = argc > 2 ? std::atoll(argv[2]) : 896;
+    const int64_t ffn = argc > 3 ? std::atoll(argv[3]) : 4864;
+    const int64_t vocab = argc > 4 ? std::atoll(argv[4]) : 151936;
+    const int reps = argc > 5 ? std::max(1, std::atoi(argv[5])) : 5;
+    const int64_t kRowCap = 8192;   // 行数封顶：vocab 全量要 76 MB 权重，手机上不必要
+
+    struct Case { const char* name; int64_t rows; int64_t cols; };
+    const Case cases[] = {
+        {"q/o 投影", hidden, hidden},
+        {"gate/up", ffn, hidden},
+        {"lm_head", std::min(vocab, kRowCap), hidden},
+    };
+
+    std::printf("# kernel-bench  hidden=%lld ffn=%lld vocab=%lld  reps=%d  线程=%d",
+                (long long)hidden, (long long)ffn, (long long)vocab, reps,
+                static_cast<int>(std::thread::hardware_concurrency()));
+#if defined(__aarch64__)
+    std::printf("  arch=arm64");
+#elif defined(__AVX2__)
+    std::printf("  arch=x86+AVX2");
+#else
+    std::printf("  arch=scalar");
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
+    std::printf("+dotprod");
+#endif
+    std::printf("  整数点积缺省=%s\n", omni::int_dot_enabled() ? "开" : "关");
+
+    std::printf("| 形状 (rows×cols) | 权重 | 浮点单行 | 整数 4 行 | 整数/浮点 |\n");
+    std::printf("|---|---|---:|---:|---:|\n");
+
+    for (const Case& c : cases) {
+        const int64_t rows = c.rows, cols = c.cols, nb = cols / omni::kQK;
+        std::vector<float> x(static_cast<size_t>(cols));
+        for (int64_t i = 0; i < cols; ++i) {
+            x[static_cast<size_t>(i)] = std::sin(0.017f * static_cast<float>(i));
+        }
+        std::vector<float> y(static_cast<size_t>(rows), 0.0f);
+
+        // ---- Q4_0 权重 ----
+        std::vector<omni::block_q4_0> w4(static_cast<size_t>(rows * nb));
+        uint32_t st = 22222u;
+        for (auto& b : w4) {
+            b.d = omni::fp32_to_fp16(0.0123f);
+            for (int j = 0; j < 16; ++j) {
+                st = st * 1103515245u + 12345u;
+                b.qs[j] = static_cast<uint8_t>((st >> 17) & 0xFF);
+            }
+        }
+        std::vector<omni::block_q8_0> xq(static_cast<size_t>(nb));
+        std::vector<int32_t> xs(static_cast<size_t>(nb));
+        omni::quantize_row_q8_0_sums(x.data(), xq.data(), xs.data(), cols);
+
+        double best_f = 1e18, best_i = 1e18;
+        for (int rep = 0; rep < reps; ++rep) {
+            const double t0 = now_ms();
+            for (int64_t r = 0; r < rows; ++r) {
+                y[static_cast<size_t>(r)] = omni::vec_dot_q4_0(
+                    w4.data() + r * nb, x.data(), cols);
+            }
+            const double t1 = now_ms();
+            omni::matmul_q4_0_q8(w4.data(), rows, cols, xq.data(), xs.data(), y.data());
+            const double t2 = now_ms();
+            best_f = std::min(best_f, t1 - t0);
+            best_i = std::min(best_i, t2 - t1);
+        }
+        std::printf("| %lld×%lld | Q4_0 | %.2f ms | %.2f ms | %+.0f%% |\n",
+                    (long long)rows, (long long)cols, best_f, best_i,
+                    (best_i / best_f - 1.0) * 100.0);
+
+        // ---- Q8_0 权重（tied embedding 的输出层就是这种；暂时只有浮点路径）----
+        std::vector<omni::block_q8_0> w8(static_cast<size_t>(rows * nb));
+        for (auto& b : w8) {
+            b.d = omni::fp32_to_fp16(0.0071f);
+            for (int j = 0; j < omni::kQK; ++j) {
+                st = st * 1103515245u + 12345u;
+                b.qs[j] = static_cast<int8_t>((static_cast<int>((st >> 17) & 0xFF)) - 128);
+            }
+        }
+        double best_q8 = 1e18;
+        for (int rep = 0; rep < reps; ++rep) {
+            const double t0 = now_ms();
+            for (int64_t r = 0; r < rows; ++r) {
+                y[static_cast<size_t>(r)] = omni::vec_dot_q8_0(
+                    w8.data() + r * nb, x.data(), cols);
+            }
+            best_q8 = std::min(best_q8, now_ms() - t0);
+        }
+        std::printf("| %lld×%lld | Q8_0 | %.2f ms | — | — |\n",
+                    (long long)rows, (long long)cols, best_q8);
+    }
+
+    if (vocab > kRowCap) {
+        std::printf("\n提示：lm_head 只量了前 %lld 行（线性投影到 %lld 行大约 ×%.1f）。\n",
+                    (long long)kRowCap, (long long)vocab,
+                    static_cast<double>(vocab) / static_cast<double>(kRowCap));
+    }
+    std::printf("\n怎么读：整数/浮点 为负才是整数路径更快。x86 上通常是正的（实测不划算），"
+                "ARM+dotprod 上应该是负的 —— 这两句都得在目标机器上重新量，别抄。\n");
+    return 0;
+}
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 2 && std::string(argv[1]) == "kernel-bench") {
+        return cmd_kernel_bench(argc, argv);
+    }
     if (argc < 3) {
         std::printf("usage:\n  omni_cli info   MODEL.omniex\n"
                     "  omni_cli run    MODEL.omniex \"text\" [max_tokens]\n"
                     "  omni_cli bench  MODEL.omniex [prefill] [decode]\n"
                     "  omni_cli logits  MODEL.omniex [token_id ...]\n"
                     "  omni_cli session MODEL.omniex [prefix] [new]   # 验证 KV 前缀复用\n"
-                    "  omni_cli bench-median MODEL [pre] [dec] [n]    # 多次取中位数（推荐）\n");
+                    "  omni_cli bench-median MODEL [pre] [dec] [n]    # 多次取中位数（推荐）\n"
+                    "  omni_cli kernel-bench [hidden] [ffn] [vocab] [reps]  # 不加载模型，直接量内核\n");
         return 2;
     }
     const std::string cmd = argv[1];

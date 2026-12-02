@@ -111,9 +111,19 @@ static float vec_dot_q4_0_avx2(const block_q4_0* w, const float* x, int64_t n) {
     const int64_t nb = n / kQK;
     const __m256i mask = _mm256_set1_epi32(0x0F);
     const __m256i eight = _mm256_set1_epi32(8);
-    __m256 acc = _mm256_setzero_ps();
 
-    for (int64_t i = 0; i < nb; ++i) {
+    // 4 条独立累加链 + 每块内部再拆两条部分和。
+    //
+    // 改之前是"单累加器 + 每块一条 4 长的 fmadd 链"，实测 4.7 ns/块（≈14 周期），
+    // 而 4 条 fmadd 的吞吐只要 4 个周期 —— 也就是说 70% 的时间在等延迟，不在算。
+    // 拆成 4 个 block 并行后，每块的 4 条依赖链互相重叠，才真正跑满吞吐。
+    // 代价：累加顺序不再是严格的 0,1,2,...,31 顺序，详见 docs/parity.md 的说明。
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    auto one_block = [&](int64_t i, __m256& acc) {
         const float d = fp16_to_fp32(w[i].d);
         const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w[i].qs));
         // 直接零扩展成 4 组 int32：bytes[0..7] / bytes[8..15]，各取低/高半字节。
@@ -126,19 +136,29 @@ static float vec_dot_q4_0_avx2(const block_q4_0* w, const float* x, int64_t n) {
         const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi32(b1, 4), mask);
 
         const float* xb = x + i * kQK;
-        __m256 sum = _mm256_mul_ps(
+        __m256 sa = _mm256_mul_ps(
             _mm256_cvtepi32_ps(_mm256_sub_epi32(lo0, eight)), _mm256_loadu_ps(xb));
-        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(lo1, eight)),
-                              _mm256_loadu_ps(xb + 8), sum);
-        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(hi0, eight)),
-                              _mm256_loadu_ps(xb + 16), sum);
-        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(hi1, eight)),
-                              _mm256_loadu_ps(xb + 24), sum);
-        acc = _mm256_fmadd_ps(sum, _mm256_set1_ps(d), acc);
-    }
+        sa = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(hi0, eight)),
+                             _mm256_loadu_ps(xb + 16), sa);
+        __m256 sb = _mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_sub_epi32(lo1, eight)), _mm256_loadu_ps(xb + 8));
+        sb = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(hi1, eight)),
+                             _mm256_loadu_ps(xb + 24), sb);
+        acc = _mm256_fmadd_ps(_mm256_add_ps(sa, sb), _mm256_set1_ps(d), acc);
+    };
 
-    __m128 lo = _mm256_castps256_ps128(acc);
-    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    int64_t i = 0;
+    for (; i + 4 <= nb; i += 4) {
+        one_block(i + 0, acc0);
+        one_block(i + 1, acc1);
+        one_block(i + 2, acc2);
+        one_block(i + 3, acc3);
+    }
+    for (; i < nb; ++i) one_block(i, acc0);
+
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
     lo = _mm_add_ps(lo, hi);
     lo = _mm_hadd_ps(lo, lo);
     lo = _mm_hadd_ps(lo, lo);
