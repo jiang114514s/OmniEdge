@@ -95,3 +95,66 @@ OMNI_VK=mock ./build/omni_cli bench models/qwen2.5-0.5b-int4.omniex 32 16   # �
 
 > 本机没有 Vulkan 运行环境，所以"GPU 真实吞吐"这一栏空着。跑通后请把
 > `OMNI_VK=1 omni_cli bench ...` 的输出补进 `docs/benchmark.md`。
+
+## 7. 真机 bring-up 踩到的三个坑（dev.6 修）
+
+这一节值得单独写，因为**三个 bug 全都能编译通过、全都在第一台真机上才炸**，
+而且不是同一个原因。
+
+### 7.1 主机指针扩展查错了层级
+
+`VK_EXT_external_memory_host` 是 **device** 扩展。原来写成：
+
+```cpp
+// 错：问的是 instance
+vkEnumerateInstanceExtensionProperties(nullptr, &n, props);
+has_host_ptr = contains(props, "VK_EXT_external_memory_host");   // 永远 false
+```
+
+instance 层根本不可能返回这个名字，所以代码"永远认为设备不支持零拷贝"，
+零拷贝路径一次都没进去过。正确做法是先拿一个 `VkPhysicalDevice`，
+再 `vkEnumerateDeviceExtensionProperties(phys, ...)`，只有命中才
+`enabledExtensionNames[] = {"VK_EXT_external_memory_host"}`。
+
+### 7.2 `vkGetMemoryHostPointerPropertiesEXT` 不在 `libvulkan.so` 的导出表里
+
+Android 的 loader 只导出核心函数和设备级 dispatch 入口。这个扩展函数属于
+**device-level**，必须：
+
+```cpp
+auto pfn = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+        vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT"));
+if (!pfn) { /* 判定不支持零拷贝，不要崩 */ }
+```
+
+直接声明并链接符号的结果是：链接期过（libvulkan 里有弱符号），
+运行期拿到空指针 → 段错误。
+
+### 7.3 没有零拷贝 ≠ 不能用 GPU
+
+Adreno 740（SM8550）就属于这种。dev.5 的逻辑是"不支持导入 → 放弃 GPU"，
+等于把一台能跑的机器判死。dev.6 加了 `upload_weights()`：
+
+```
+不支持 host import
+   ▼
+VkBuffer(DEVICE_LOCAL)  +  一块 HOST_VISIBLE|HOST_COHERENT staging
+   ▼
+vkCmdCopyBuffer(staging -> device)   // 仅初始化时一次
+   ▼
+推理期：直接 bind 已上传的 buffer，仍然零拷贝
+```
+
+代价是首次加载多一次 351 MB 的拷贝（一次性，约 100–300 ms 量级），
+收益是**每 token 少 700 MB 的权重搬运**——这笔账在任何 UMA 机器上都划算。
+
+判断顺序因此变成三级：
+
+| 设备能力 | 走的路径 | 每 token 权重搬运 |
+|---|---|---|
+| 有 `VK_EXT_external_memory_host` + 对齐达标 | 直接导入 mmap 页 | 0 |
+| 无该扩展 | device-local + staging 一次上传 | 0 |
+| 无 Vulkan / 提交失败 | CPU | 0（本来就在内存里） |
+
+三条路的结果必须一致——`test_hybrid` 断言三种情况下 `y` 的
+`max|diff| < 1e-3`。

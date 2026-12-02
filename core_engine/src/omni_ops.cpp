@@ -491,8 +491,27 @@ void softmax_inplace(float* x, int64_t n) {
     for (int64_t i = 0; i < n; ++i) x[i] *= inv;
 }
 
+#if defined(OMNI_NEON)
+// NEON 版 float 点积。这条路以前**只有 AVX2**，ARM 上直接落到标量 ——
+// 而批量 prefill 的内层循环走的就是 dot_f32，所以 ARM 的 prefill 一直没吃上向量化。
+static float dot_f32_neon(const float* a, const float* b, int64_t n) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vmlaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vmlaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    float s = omni_hadd_f32x4(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+#endif
+
 float dot_f32(const float* a, const float* b, int64_t n) {
-#if defined(__AVX2__)
+#if defined(OMNI_NEON)
+    return dot_f32_neon(a, b, n);
+#elif defined(__AVX2__)
     // 批量 prefill 的内层循环就走这里（权重行已解成 float），所以它必须是 SIMD 的。
     // 只做标量版时，批量 prefill 反而比逐 token 慢 —— 因为丢掉了 Q4 kernel 的向量化。
     __m256 acc = _mm256_setzero_ps();

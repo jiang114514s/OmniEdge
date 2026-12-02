@@ -35,6 +35,34 @@ namespace {
 
 constexpr int kMaxRowsPerDispatch = 65535;
 
+// ---------------------------------------------------------------------------
+// Android 可移植性修复：Vulkan 扩展函数必须动态获取
+//
+// 问题：libvulkan.so 在 Android 上是 **loader**，只导出极少数入口函数
+//      （vkGetInstanceProcAddr / vkCreateInstance / vkEnumerateInstanceVersion / vkGetDeviceProcAddr）。
+//      直接链接调用 vkGetMemoryHostPointerPropertiesEXT 会在链接期报
+//      "undefined reference to vkGetMemoryHostPointerPropertiesEXT"。
+//      实测（OnePlus PKG110 / Android 15 / libvulkan.so 211 KB）：
+//        vkGetInstanceProcAddr                    FOUND
+//        vkCreateInstance                         FOUND
+//        vkGetDeviceProcAddr                      FOUND
+//        vkGetMemoryHostPointerPropertiesEXT      missing   ← loader 不导出该符号
+//
+// 修复：拿到 VkDevice 后用 vkGetDeviceProcAddr 取扩展函数指针；
+//      取不到就明确报错并退回 CPU（上层已有回退逻辑），不崩。
+// ---------------------------------------------------------------------------
+using PFN_omni_GetMemoryHostPointerPropertiesEXT =
+    VkResult (*)(VkDevice, VkExternalMemoryHandleTypeFlagBits, const void*,
+                 VkMemoryHostPointerPropertiesEXT*);
+
+static PFN_omni_GetMemoryHostPointerPropertiesEXT load_host_ptr_props(VkDevice dev) {
+    if (!dev) return nullptr;
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(vkGetDeviceProcAddr);
+    if (!gdpa) return nullptr;
+    return reinterpret_cast<PFN_omni_GetMemoryHostPointerPropertiesEXT>(
+        gdpa(dev, "vkGetMemoryHostPointerPropertiesEXT"));
+}
+
 std::string shader_path(const char* name) {
     const char* dir = std::getenv("OMNI_SHADER_DIR");
     std::string base = dir && *dir ? dir : "core_engine/shaders";
@@ -67,27 +95,13 @@ public:
         app.pApplicationName = "OmniEdge";
         app.apiVersion = VK_API_VERSION_1_1;
 
-        uint32_t ext_count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr);
-        std::vector<VkExtensionProperties> exts(ext_count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, exts.data());
-        bool has_host_ptr = false;
-        for (auto& e : exts) {
-            if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
-                has_host_ptr = true;
-            }
-        }
-        info_.external_host_memory = has_host_ptr;
-        if (!has_host_ptr) {
-            if (err) *err = "设备/loader 不支持 VK_EXT_external_memory_host（零拷贝不可用）";
-            return false;
-        }
-
-        const char* inst_exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+        // 注意：VK_EXT_external_memory_host 是 **device 扩展**，不是实例扩展。
+        // 早期版本在实例层枚举/启用它，结果在 Android 上永远命中不到 → 直接判定"不支持"。
+        // 现在实例层不启用任何扩展（1.1 已含需要的 core 功能），到物理设备上再查。
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo = &app;
-        ci.enabledExtensionCount = 1;
-        ci.ppEnabledExtensionNames = inst_exts;
+        ci.enabledExtensionCount = 0;
+        ci.ppEnabledExtensionNames = nullptr;
         if (vkCreateInstance(&ci, nullptr, &instance_) != VK_SUCCESS) {
             if (err) *err = "vkCreateInstance 失败";
             return false;
@@ -121,7 +135,24 @@ public:
             return false;
         }
 
-        // 打开 external_memory_host 的设备扩展
+        // 在**物理设备**上查 VK_EXT_external_memory_host（Adreno 740 实测没有这个扩展，
+        // 所以这里不能当成硬性前提：没有它就走"一次性上传"兜底，仍然能上 GPU）。
+        uint32_t de_count = 0;
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &de_count, nullptr);
+        std::vector<VkExtensionProperties> device_exts(de_count);
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &de_count, device_exts.data());
+        bool has_host_ptr = false;
+        for (auto& e : device_exts) {
+            if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+                has_host_ptr = true;
+            }
+        }
+        info_.external_host_memory = has_host_ptr;
+        info_.zero_copy_capable = has_host_ptr;
+        if (!has_host_ptr) {
+            std::fprintf(stderr, "[omni] 设备无 VK_EXT_external_memory_host -> 权重走一次性上传（非零拷贝）\n");
+        }
+
         const char* dev_exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -131,10 +162,10 @@ public:
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = dev_exts;
+        dci.enabledExtensionCount = has_host_ptr ? 1u : 0u;
+        dci.ppEnabledExtensionNames = has_host_ptr ? dev_exts : nullptr;
         if (vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
-            if (err) *err = "vkCreateDevice 失败（设备可能不支持外部内存）";
+            if (err) *err = "vkCreateDevice 失败";
             return false;
         }
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
@@ -212,20 +243,27 @@ public:
             if (err) *err = "backend 未初始化";
             return false;
         }
+        // 没有 VK_EXT_external_memory_host（Adreno 740 就是这样）时，退回"一次性上传"：
+        // 仍然是 GPU 计算，只是不再零拷贝，代价是显存里多一份权重。
+        if (!info_.zero_copy_capable) {
+            return upload_weights(host_ptr, bytes, handle, err);
+        }
         const uint64_t align = info_.min_host_align ? info_.min_host_align : 4096;
         if (reinterpret_cast<uintptr_t>(host_ptr) % align != 0) {
-            if (err) {
-                *err = "权重指针未按 minImportedHostPointerAlignment(" +
-                       std::to_string(align) + ") 对齐，无法零拷贝导入";
-            }
-            return false;
+            // 对齐不满足时不报死，直接走上传兜底（比整条 GPU 路径作废要好）
+            return upload_weights(host_ptr, bytes, handle, err);
         }
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkMemoryHostPointerPropertiesEXT props{
             VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-        if (vkGetMemoryHostPointerPropertiesEXT(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                                host_ptr, &props) != VK_SUCCESS) {
+        auto pfn_get_props = load_host_ptr_props(device_);
+        if (!pfn_get_props) {
+            if (err) *err = "设备未提供 vkGetMemoryHostPointerPropertiesEXT（loader 只导出核心入口，需动态获取）";
+            return false;
+        }
+        if (pfn_get_props(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                          host_ptr, &props) != VK_SUCCESS) {
             if (err) *err = "vkGetMemoryHostPointerPropertiesEXT 失败";
             return false;
         }
@@ -264,6 +302,110 @@ public:
         vkBindBufferMemory(device_, buf.buffer, buf.memory, 0);
         buf.bytes = bytes;
 
+        std::lock_guard<std::mutex> lk(mu_);
+        const int id = next_handle_++;
+        weights_[id] = buf;
+        *handle = id;
+        return true;
+    }
+
+    // 兜底路径：分配 device-local 缓冲 + staging 拷贝一次（vkCmdCopyBuffer），
+    // 之后每个 token 都不再搬权重。UMA 上这块"显存"其实就是同一块 DDR 的另一段，
+    // 所以额外的 350 MB 通常来自内存压缩/驱动预留，真机实测要盯一下内存占用。
+    bool upload_weights(const void* host_ptr, size_t bytes, int* handle, std::string* err) {
+        Buffer buf;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device_, &bi, nullptr, &buf.buffer) != VK_SUCCESS) {
+            if (err) *err = "vkCreateBuffer 失败（上传路径）";
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, buf.buffer, &req);
+
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys_, &mp);
+        uint32_t type_idx = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                type_idx = i;
+                break;
+            }
+        }
+        if (type_idx == UINT32_MAX) type_idx = 0;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type_idx;
+        if (vkAllocateMemory(device_, &ai, nullptr, &buf.memory) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, buf.buffer, nullptr);
+            if (err) *err = "vkAllocateMemory 失败（上传路径，显存不足？）";
+            return false;
+        }
+        vkBindBufferMemory(device_, buf.buffer, buf.memory, 0);
+
+        // staging：host-visible，一次 memcpy
+        HostBuffer stage;
+        VkBufferCreateInfo sbi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        sbi.size = bytes;
+        sbi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateBuffer(device_, &sbi, nullptr, &stage.buffer) != VK_SUCCESS) {
+            if (err) *err = "创建 staging buffer 失败";
+            return false;
+        }
+        VkMemoryRequirements sreq{};
+        vkGetBufferMemoryRequirements(device_, stage.buffer, &sreq);
+        VkMemoryAllocateInfo sai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        sai.allocationSize = sreq.size;
+        sai.memoryTypeIndex = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if ((sreq.memoryTypeBits & (1u << i)) &&
+                (mp.memoryTypes[i].propertyFlags & need) == need) {
+                sai.memoryTypeIndex = i;
+                break;
+            }
+        }
+        if (sai.memoryTypeIndex == UINT32_MAX ||
+            vkAllocateMemory(device_, &sai, nullptr, &stage.memory) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, stage.buffer, nullptr);
+            if (err) *err = "分配 staging 内存失败";
+            return false;
+        }
+        vkBindBufferMemory(device_, stage.buffer, stage.memory, 0);
+        vkMapMemory(device_, stage.memory, 0, VK_WHOLE_SIZE, 0, &stage.mapped);
+        std::memcpy(stage.mapped, host_ptr, bytes);
+        stage.bytes = bytes;
+
+        // 一次拷贝 + 等待
+        VkCommandBufferAllocateInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cb.commandPool = cmd_pool_;
+        cb.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cb.commandBufferCount = 1;
+        VkCommandBuffer cmd{};
+        vkAllocateCommandBuffers(device_, &cb, &cmd);
+        VkCommandBufferBeginInfo bi2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bi2);
+        VkBufferCopy region{0, 0, bytes};
+        vkCmdCopyBuffer(cmd, stage.buffer, buf.buffer, 1, &region);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        vkQueueSubmit(queue_, 1, &si, fence_);
+        vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+        vkResetFences(device_, 1, &fence_);
+        vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
+        vkUnmapMemory(device_, stage.memory);
+        vkDestroyBuffer(device_, stage.buffer, nullptr);
+        vkFreeMemory(device_, stage.memory, nullptr);
+
+        buf.bytes = bytes;
+        buf.zero_copy = false;
         std::lock_guard<std::mutex> lk(mu_);
         const int id = next_handle_++;
         weights_[id] = buf;
@@ -391,6 +533,7 @@ private:
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         size_t bytes = 0;
+        bool zero_copy = true;
     };
     struct HostBuffer {
         VkBuffer buffer = VK_NULL_HANDLE;

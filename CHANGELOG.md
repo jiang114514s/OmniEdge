@@ -2,6 +2,49 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.10.0-dev.6] - 2026-12-02
+
+### Fixed — Vulkan 路径在真机上起不来（三个独立的 bug）
+
+1. **主机扩展查错了层级**。`VK_EXT_external_memory_host` 是 **device** 扩展，
+   dev.5 却拿 `vkEnumerateInstanceExtensionProperties` 去问 instance，
+   必然查不到 → 永远走 fallback。改成创建设备前查 device 扩展属性，
+   只有真支持时才把它加进 `enabledExtensionNames`。
+2. **Android 的 `libvulkan.so` 不导出 `vkGetMemoryHostPointerPropertiesEXT`**。
+   它是 device 级函数，只能用 `vkGetDeviceProcAddr` 拿。
+   dev.5 直接链接符号 → 编译过、运行期 `dlsym` 空指针。改成动态取址，
+   取不到就判定该设备不支持零拷贝。
+3. **没有零拷贝就没法跑**。Adreno 740（SM8550）实测不给
+   `VK_EXT_external_memory_host`，dev.5 在这个分支直接放弃 GPU。
+   新增 `upload_weights()` fallback：device-local 显存 + 一次 staging
+   `vkCmdCopyBuffer`，权重只在初始化时拷一次，推理期仍然零拷贝。
+
+### Added
+
+- `dot_f32` 的 **NEON** 实现（之前只有标量 + AVX2）。RMSNorm、残差、attention
+  的 `Q·K`/`P·V` 全走这条路径，ARM 上不再退化成标量循环。
+- `batch_cap_` **按架构分档**：`__aarch64__` 给 64，x86 给 8。
+  融合 Q4 kernel 只覆盖 T≤8，x86 上把 batch 开到 32 反而更慢（dev.5 实测），
+  而 ARM 上大 batch 摊薄权重读取的收益更大。
+- `omni_cli bench` 新增 **环境自检**（`bench_env_check`）：测量前扫 `/proc`
+  找残留的 `omni_cli` 进程（实测会让结果偏 2.6×），并打印
+  `/sys/class/thermal/thermal_zone*/temp`，避免把降频当成优化收益。
+  Windows 下自动跳过。
+
+### 实测
+
+| 项 | 值 |
+|---|---|
+| x86 AVX2 decode（48 tok，24 ctx，4 线程，4 次中位数） | **13.50 tok/s** |
+| x86 AVX2 prefill 24 tok | **908.8 ms** |
+| 单元测试 | 19/19 通过（含 SIMD 自检、SM8550 拓扑） |
+
+### 说明（不夸大）
+
+本机没有 Vulkan loader、没有 GPU，Vulkan 路径只做到**编译期 + mock 后端验证**。
+上面三条修复全部来自对 Android 端报错的代码级推断，真机数字必须等设备重测后才写进
+`docs/benchmark.md`。mock 后端的数字一律标注为 mock，不当成 GPU 成绩。
+
 ## [0.10.0-dev.5] - 2026-12-01
 
 ### Changed

@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,12 +45,25 @@ def gh(method: str, path: str, payload=None):
         headers={"Authorization": "token " + token,
                  "Accept": "application/vnd.github+json",
                  "User-Agent": "OmniEdge-release", "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            body = r.read()
-            return r.status, (json.loads(body) if body else {})
-    except urllib.error.HTTPError as e:
-        return e.code, {"error": e.read().decode("utf-8", "replace")[:300]}
+    # 网络层要重试：拉 release 列表时真的遇到过
+    # http.client.IncompleteRead(374053 bytes read, 6619 more expected) ——
+    # 一次瞬时抖动就让整个发版流程挂掉，没有道理。
+    last_err = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                body = r.read()
+                return r.status, (json.loads(body) if body else {})
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            # 4xx 是我们自己的问题，重试没用；5xx 与超时才重试
+            if e.code < 500 and e.code not in (429,):
+                return e.code, {"error": detail}
+            last_err = "HTTP %d: %s" % (e.code, detail)
+        except Exception as e:                        # IncompleteRead / 超时 / 连接重置
+            last_err = "%s: %s" % (type(e).__name__, e)
+        time.sleep(1.5 * (2 ** attempt))
+    return 0, {"error": last_err}
 
 
 def owner() -> str:

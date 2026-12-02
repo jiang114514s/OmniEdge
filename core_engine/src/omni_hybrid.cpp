@@ -44,10 +44,9 @@ void cpu_rows(const void* w, DType dtype, const float* x, float* y,
 
 HybridExecutor::HybridExecutor(ThreadPool* pool, AccelBackend* accel, double gpu_share)
     : pool_(pool), accel_(accel), gpu_share_(gpu_share) {
-    if (accel_ && !accel_->info().external_host_memory) {
-        // 不支持外部内存导入 = 零拷贝做不到，直接不启用（而不是偷偷 copy）
-        disabled_ = true;
-    }
+    // 没有 VK_EXT_external_memory_host 的设备（例如 Adreno 740）会走"权重一次性上传"，
+    // 那时不是零拷贝，但 GPU 计算仍然有效 —— 所以这里**不再**因此禁用。
+    // 是否零拷贝记录在 accel_->info().zero_copy_capable 里，由调用方决定要不要提示。
 }
 
 bool HybridExecutor::bind(int key, const void* host_ptr, size_t bytes, std::string* err) {

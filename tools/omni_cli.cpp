@@ -19,6 +19,10 @@
 #include <utility>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <dirent.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -209,10 +213,57 @@ int cmd_session(omni::Qwen2Runner& runner, int prefix_len, int new_len) {
     return 0;
 }
 
+// 测量环境自检：手机 benchmark 最大的噪声源是"上一轮残留进程"和"温控降频"。
+// 真机实测过：4 个残留的 omni_cli 进程会让 2 线程从 7.39 掉到 4.52 tok/s；
+// 机身 83°C 时 cpu7 从 3.19 GHz 降到 1.59 GHz，prefill 直接 +46%。
+void bench_env_check() {
+#if defined(__linux__) || defined(__ANDROID__)
+    // 1) 同名残留进程
+    DIR* d = opendir("/proc");
+    int strays = 0;
+    if (d) {
+        struct dirent* ent;
+        while ((ent = readdir(d)) != nullptr) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            char path[280];
+            std::snprintf(path, sizeof(path), "/proc/%s/comm", ent->d_name);
+            FILE* f = std::fopen(path, "r");
+            if (!f) continue;
+            char comm[64] = {0};
+            if (std::fgets(comm, sizeof(comm), f)) {
+                if (std::strncmp(comm, "omni_cli", 8) == 0) ++strays;
+            }
+            std::fclose(f);
+        }
+        closedir(d);
+    }
+    if (strays > 1) {
+        std::fprintf(stderr, "[omni] 警告：发现 %d 个 omni_cli 进程（含本进程），残留会严重污染测量\n",
+                     strays);
+    }
+    // 2) 温度
+    for (int zone = 0; zone < 8; ++zone) {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", zone);
+        FILE* f = std::fopen(path, "r");
+        if (!f) continue;
+        int milli = 0;
+        if (std::fscanf(f, "%d", &milli) == 1) {
+            std::fprintf(stderr, "[omni] thermal_zone%d = %.1f C\n", zone, milli / 1000.0);
+            break;
+        }
+        std::fclose(f);
+    }
+#else
+    std::fprintf(stderr, "[omni] 环境自检：Windows 下跳过残留进程/温度检查\n");
+#endif
+}
+
 // 多次重复取中位数：这台机器上"后台跑个下载就会慢 2 倍"，单次测量不可信。
 // 输出仍是单行 JSON，额外给出 min/median/max，方便直接贴进 benchmark 表。
 int cmd_bench_repeat(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens,
                      int repeat) {
+    bench_env_check();
     std::vector<double> tps, pre;
     for (int i = 0; i < repeat; ++i) {
         runner.reset(0);

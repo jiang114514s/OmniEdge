@@ -27,6 +27,7 @@ struct AccelInfo {
     std::string api;                 // "vulkan 1.1" / "mock" / "none"
     bool uma = false;                // 统一内存（手机 SoC 通常 true）
     bool external_host_memory = false;   // 支持 VK_EXT_external_memory_host
+    bool zero_copy_capable = false;      // 真的能零拷贝（external_host_memory 且驱动接受导入）
     uint64_t min_host_align = 0;     // minImportedHostPointerAlignment（导入指针必须对齐）
     uint64_t device_local_bytes = 0;
 };

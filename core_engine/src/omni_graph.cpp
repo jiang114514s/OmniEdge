@@ -213,9 +213,11 @@ bool Qwen2Runner::enable_gpu(AccelBackend* backend, std::string* err) {
         if (err) *err = "backend 为空";
         return false;
     }
-    if (!backend->info().external_host_memory) {
-        if (err) *err = "设备不支持 external memory host（零拷贝不可用），保持纯 CPU";
-        return false;
+    // 这里不再要求 zero-copy：Adreno 等驱动不支持 external memory host 时，
+    // backend 会自动退成"权重一次性上传"，GPU 仍然能用（只是多 350MB 显存）。
+    if (!backend->info().zero_copy_capable && verbose_) {
+        std::fprintf(stderr, "[omni] 本设备不支持零拷贝导入，权重将一次性上传到显存（+%.0f MB）\n",
+                     static_cast<double>(out_w_.nbytes) / 1e6);
     }
     hybrid_ = std::make_unique<HybridExecutor>(pool_.get(), backend, 0.75);
     const size_t bytes = out_w_.nbytes;
