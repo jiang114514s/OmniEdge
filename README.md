@@ -61,6 +61,51 @@
 
 > 实测表格见 [`docs/benchmark.md`](docs/benchmark.md)，数字只有在本机跑出来才写进去，不写 PPT 数。
 
+#### 1.5 内核可裁决 —— 一条命令在你自己的手机上决定开哪个内核
+
+性能优化最容易变成口说无凭：我这台机器快的，你那台可能更慢。所以内核层面不靠嘴，
+给一条**不加载模型、不依赖 Python、单线程跑完**的对比命令：
+
+```bash
+omni_cli kernel-bench                       # 默认按 0.5B 的形状：896 / 4864 / 151936
+omni_cli kernel-bench 896 4864 151936 5     # hidden ffn vocab 重复次数
+```
+
+输出会先报 `arch=`（arm64 / x86+AVX2 / scalar，带不带 `+dotprod`）和整数点积的缺省开关，
+再按形状给「浮点单行 / 整数 4 行 / 比值」三列。**比值是负的才说明整数路径更快。**
+
+本机（x86 AVX2）实测，这也是为什么整数点积在 x86 上默认**关**：
+
+| 形状 | 浮点单行 | 整数 4 行 | 整数/浮点 |
+|---|---:|---:|---:|
+| 896×896（q/o 投影） | 0.14 ms | 0.13 ms | -11% |
+| 4864×896（gate/up） | 0.79 ms | 0.85 ms | **+7%** |
+| 8192×896（lm_head 前 8192 行） | 1.47 ms | 1.69 ms | **+15%** |
+
+机理和取舍全写在 [`docs/benchmark.md`](docs/benchmark.md) §7：AVX2 的 `vfmaddps` 已经是
+8 MAC/指令，整数链路要 3.5 条指令才做完 16 MAC，换算下来持平；而 ARM 的 `vdotq_s32`
+是 **16 MAC/1 指令**，对 NEON 浮点的 4 MAC 是 4×，所以 `__ARM_FEATURE_DOTPROD`
+存在时整数点积**默认开**，其余情况默认关（`OMNI_INT_DOT=1` 可强制）。
+
+另外记一笔**没做**的优化，免得被当成已完成：Q8_0 的 lm_head 本来也打算上 int8，
+量完发现它是**字节带宽受限**（Q4_0 0.79 ms vs Q8_0 1.21 ms，时间几乎正比于权重字节数），
+换 int8 算术一个字节都不会少读，收益为零 —— 所以不做，理由留在文档里。
+
+#### 1.6 内核写快的前提：先看是延迟受限还是吞吐受限
+
+这条是踩出来的。第一版整数点积比浮点还慢（0.82 ms vs 0.71 ms / 4864×896），
+原因不是指令多，而是 `acc = fmadd(cvt(madd(...)), dwx, acc)` 只有**一个**累加器，
+`vfmadd` 的 4 周期延迟把流水线卡死：实测 14 周期/块，而吞吐只要 4 周期。
+拆成 4 条独立累加链后回到 0.72 ms；同样的毛病在浮点内核里也存在，一起修掉：
+
+| 形状 | 改前 | 改后 |
+|---|---:|---:|
+| 896×896（1088 万 MAC，小矩阵） | 0.19 ms | **0.14 ms（-26%）** |
+| 4864×896（2.4 MB 权重） | 0.64 ms | 0.65 ms（**没变化，本来就是带宽受限**） |
+
+端到端因此看不出差别（13.5 tok/s 量级，噪声 ±3%）—— 这条优化是为小矩阵和后续展开留的余量，
+不是为了今天的 tok/s。**改了就要说实话。**
+
 #### 2. 全新架构 —— 推理与训练解耦，但共享同一张图
 
 ```
@@ -81,7 +126,8 @@
 推理端和训练端看到的是同一组 `pack/dequant` 逻辑，所以：
 
 - 续训不需要“反量化 → 训练 → 再量化”的往返漂移；
-- 手机上的数值行为 = Colab 上的数值行为（同一套 Q4_0 点积内核，标量参考实现 + NEON 实现逐位对齐测试）。
+- 手机上的数值行为 = Colab 上的数值行为（同一套 Q4_0 点积内核，标量参考实现 + AVX2/NEON 实现，
+  加载时用确定性数据**运行时对拍**，对不上就永久退回标量并打日志）。
 
 #### 3. 卓越的训练效果 —— 自定义 Loss 调度器，让曲线接近直线
 
@@ -226,7 +272,7 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | C++ 单元测试（zig 交叉编译） | **11/11 通过**（量化/点积/线程池/KV 分页/Arena 对齐） |
 | C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
 | **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
-| 真实模型桌面速度 | decode **14.1 tok/s**（3 次中位数）、prefill **36.2 ms/token** @ 4 线程；同机标量基线 3.63 tok/s / 165 ms/token → **3.9× / 4.6×** |
+| 真实模型桌面速度 | decode **13.5~14.1 tok/s**（多次中位数，随机器负载波动）、prefill **36.2 ms/token** @ 4 线程；同机标量基线 3.63 tok/s / 165 ms/token → **3.7~3.9× / 4.6×** |
 | CPU+Vulkan 混合（mock，自动标定） | decode **12.6 tok/s**（与纯 CPU 持平 → 调度零损耗）；GPU 真实数字待真机 |
 | 训练平滑度消融（240 步，15% 噪声） | 抖动 1.08e-02 → 8.65e-03 → **7.34e-03**；R² 0.9340 → 0.9365 → **0.9491** |
 | **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **3866 ms**（拓扑修复后，多线程从"完全失效"变为有效）；详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |
@@ -244,10 +290,11 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | 目录/文档/格式规范 | ✅ 完成（`converter/OMNIEX_SPEC.md` / `ARCHITECTURE.md` / `docs/parity.md`） |
 | `convert.py`（HF → .omniex） | ✅ 本机跑通（reference 后端；llama.cpp 走 GGUF 往返导入；MNN 产出对照） |
 | `verify_omniex.py` | ✅ 独立校验器 + 6 类篡改模糊测试 |
-| `core_engine` | ✅ 编译通过 + 11 项单测通过 + 跨语言 logits 对齐 5.1e-07（见 `docs/build.md`） |
+| `core_engine` | ✅ 编译通过 + **19 项单测**通过 + 跨语言 logits 对齐 5.1e-07（见 `docs/build.md`） |
+| 内核对比（`omni_cli kernel-bench`） | ✅ x86 已量；**ARM + dotprod 待真机**（一条命令，见 §1.5） |
 | Android JNI / Kotlin / Gradle | ✅ 骨架完成 ⏳ 待真机（需要你的设备） |
 | `desktop_train` 手写循环 | ✅ 本机 CPU 实跑通过（torch 2.15 CPU） |
-| 真机 benchmark 数字 | ⬜ 需要设备（`docs/benchmark.md` 空表已准备好） |
+| 真机 benchmark 数字 | ✅ OnePlus PKG110 / SM8550 已填（`docs/benchmark.md` §3）；Vulkan 真实吞吐仍缺 |
 | 版本策略 | ✅ [`docs/release-policy.md`](docs/release-policy.md)：每 10 个 dev + CI 全绿 → 0.1 递增正式版；失败 dev 自动删 |
 | 通用 IR | ⬜ Roadmap v0.2 |
 
@@ -255,10 +302,17 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 
 ## Roadmap
 
-- **v0.1（本周）**：链路打通，Qwen2.5-0.5B 全流程可跑，Android 出 token。
-- **v0.2**：`.omniex` 支持 per-channel scale + 混合精度层选择（attention 保 8-bit，FFN 走 4-bit）。
-- **v0.3**：KV Cache 分页淘汰策略 + 滑动窗口注意力，目标 8k 上下文常驻内存 < 120 MB。
-- **v0.4**：训练侧接入 `.omniex` 原生反传（不再需要 shadow fp32 全量）。
+- ~~**v0.1**：链路打通，Qwen2.5-0.5B 全流程可跑，Android 出 token。~~ ✅
+- ~~**v0.2**：KV Cache 分页 + 前缀复用~~ ✅ ／ ~~**v0.3**：NEON 内核~~ ✅ ／ ~~**v0.4**：融合多 token prefill~~ ✅
+- ~~**v0.9**：CPU + Vulkan 混合调度、自动标定、失败一次回退~~ ✅
+- **v0.10（当前，dev 阶段）**：内核可裁决（`kernel-bench`）+ 整数点积 + 文档纠偏。
+  正式版条件按 `docs/release-policy.md`：10 个 dev + CI 全绿。
+- **v0.11（下一步，按收益排序）**：
+  1. **真机裁决整数点积**：ARM+dotprod 上 `kernel-bench` 拿到实数，负的就默认开；
+  2. Vulkan 真机 bring-up 复测（dev.6 已修掉三个启动期 bug，等设备验证）；
+  3. lm_head 从"少读字节"下手（分块 argmax / 更低位宽），**不是**换 int8 算术 ——
+     它已经是字节带宽受限，换算术收益为零（证据见 `docs/benchmark.md` §7）。
+- **v0.2x**：`.omniex` 支持 per-channel scale + 混合精度层选择（attention 保 8-bit，FFN 走 4-bit）。
 
 ---
 
