@@ -141,7 +141,10 @@ def cmd_dev() -> int:
     n = 1
     for r in rels:
         p = parse(r["tag_name"])
-        if p and p["dev"] and "v%d.%d.0-dev." % (p["major"], p["minor"]) == target:
+        # 注意：这里比的必须是**去掉 -dev.N 的基版本**。
+        # 原来写成 "v%d.%d.0-dev." == target（target 是 "v0.10.0"），永远不成立，
+        # 好在后面还有 while 兜底把 n 顶上去，所以 dev 编号一直是对的 —— 掩盖了这个 bug。
+        if p and p["dev"] and "v%d.%d.0" % (p["major"], p["minor"]) == target:
             n = max(n, p["dev"] + 1)
     # 双保险：算出的 tag 若已存在（上次发布只成功一半就会出现），继续往后挪
     while ("%s-dev.%d" % (target, n)) in existing:
@@ -179,7 +182,8 @@ def cmd_official() -> int:
     devs = []
     for r in rels:
         p = parse(r["tag_name"])
-        if p and p["dev"] and "v%d.%d.0-dev." % (p["major"], p["minor"]) == target:
+        # 同上：比基版本，不要比 "-dev." 前缀（那条判断永远为假，导致计数恒为 0）
+        if p and p["dev"] and "v%d.%d.0" % (p["major"], p["minor"]) == target:
             devs.append(r)
     print("目标正式版:", target, "| 已累计 dev:", len(devs))
     if len(devs) < DEV_PER_OFFICIAL:
