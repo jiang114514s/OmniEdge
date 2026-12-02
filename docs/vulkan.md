@@ -24,15 +24,30 @@ VkImportMemoryHostPointerInfoEXT         // 把 host 页导入成 VkDeviceMemory
 vkBindBufferMemory(buffer, imported)     // VkBuffer 直接指向同一组物理页
 ```
 
-要求：指针按 `minImportedHostPointerAlignment` 对齐（真机常见 4KB~64KB）。
-`.omniex` 的 payload 本来就是 64 B 对齐、整块 mmap，所以加载器只要把 base 向上取整到该对齐即可。
+要求：指针按 `minImportedHostPointerAlignment` 对齐（真机常见 4KB~64KB），而
+`.omniex` 的 payload 只保证 64 B 对齐。做法是**向上取整 + 用 descriptor offset 补回起点**：
+
+```cpp
+HostImport hi = align_host_import(host_ptr, bytes, align);   // 纯函数，有单测
+// hi.aligned_ptr / hi.shift / hi.aligned_bytes
+bi.size = hi.aligned_bytes;                 // 多导入 shift 个字节，保证覆盖到最后 1 字节
+import.pHostPointer = hi.aligned_ptr;
+infos[0] = {w.buffer, hi.shift, VK_WHOLE_SIZE};   // ← 这一行不能漏
+```
+
+最后那行是关键：descriptor 的 `offset` 必须等于 `shift`，shader 里的 index 0 才对得上原始数据起点。
+漏掉它不会报错，只会让**每个权重整体错位**、输出变成垃圾 —— 这种错没有异常、没有日志，
+所以 `align_host_import` 的算术在 `test_hybrid` 里被单独钉了 5 条断言
+（取整、shift 范围、字节数、已对齐时 shift=0、空指针失败）。
 
 ## 2. 谁算 GPU、谁算 CPU
 
 | 算子 | 位置 | 原因 |
 |---|---|---|
 | 输出层 GEMV（151936×896） | **GPU + CPU 并行** | 单次最大，值得一次队列提交 |
-| FFN / 注意力投影（896×896、4864×896） | CPU（可切 GPU） | 中等，按标定比例决定 |
+| FFN / 注意力投影（896×896、4864×896） | **CPU（未导入）** | 目前**只有输出层被 `import_weights`**。
+"可切 GPU" 是没实现的说法，已改：要切就得给每层的 FFN 权重各建一个 VkBuffer + 一次导入，
+按当前 256 行的提交阈值判断，小矩阵过队列反而更慢 |
 | RoPE / RMSNorm / softmax / KV 页管理 | CPU | 逻辑重、数据量小，过 GPU 反而慢 |
 | 采样 | CPU | 同上 |
 
@@ -64,8 +79,8 @@ share = r_gpu / (r_gpu + r_cpu)      // r = rows / ms
    `enable_gpu()` 返回 false，`gemv()` 走 CPU 分支。全程不抛异常、不改结果。
 2. **运行期失败 → 一次回退**：提交失败或 fence 超时，立刻用 CPU 补齐这段，并把 `disabled_` 置真
    （不再每层试错）。测试 `test_hybrid` 里用 `FailingBackend` 覆盖了这个分支。
-3. **结果正确性优先**：GPU 段失败后 CPU 重算，最终 y 必须与纯 CPU 逐元素一致
-   （单测断言 `max|diff| < 1e-3`）。
+3. **结果正确性优先**：GPU 段失败后 CPU 重算，最终 y 必须与纯 CPU 一致
+   （单测断言 `max|diff| < 1e-3`；**不是逐元素相等** —— 一行由谁算会变，结果语义不会变）。
 
 ## 5. 编译与运行
 
@@ -88,9 +103,12 @@ OMNI_VK=mock ./build/omni_cli bench models/qwen2.5-0.5b-int4.omniex 32 16   # �
 | 项 | 状态 |
 |---|---|
 | 分片逻辑边界（阈值/极端 share/0 行） | ✅ 6 条单测 |
-| mock 后端端到端（导入 → 提交 → 合并） | ✅ 与纯 CPU `max|diff| = 0` |
-| GPU 失败自动回退 | ✅ 单测覆盖 |
-| 自动标定 | ✅ mock 下从 9.9 恢复到 12.6 tok/s |
+| mock 后端端到端（导入 → 提交 → 合并） | ✅ 与纯 CPU `max|diff| = 2.9e-06`（早先这里写 "= 0"，那是四舍五入后的口头值，改为实际断言值） |
+| **零拷贝路径**：一个字节都不上传 | ✅ `weights_uploaded_bytes() == 0` |
+| **上传兜底路径**：只上传一次、结果仍对 | ✅ `weights_uploaded_bytes() == 权重字节数`，且读的是**副本**（真的复制了一份，不是仍读原指针） |
+| host 指针对齐算术（向上取整 + shift） | ✅ 5 条单测（`align_host_import`） |
+| GPU 失败自动回退 | ✅ 单测覆盖（`FailingBackend`） |
+| 自动标定 | ✅ 断言 `calibrated()` 为真、`gpu_share ∈ (0.05, 0.95]`；mock 下从 9.9 恢复到 12.6 tok/s |
 | **真实 Vulkan 执行** | ⏳ 需要设备（本机无 Vulkan loader / 无 GPU） |
 
 > 本机没有 Vulkan 运行环境，所以"GPU 真实吞吐"这一栏空着。跑通后请把
@@ -156,5 +174,6 @@ vkCmdCopyBuffer(staging -> device)   // 仅初始化时一次
 | 无该扩展 | device-local + staging 一次上传 | 0 |
 | 无 Vulkan / 提交失败 | CPU | 0（本来就在内存里） |
 
-三条路的结果必须一致——`test_hybrid` 断言三种情况下 `y` 的
-`max|diff| < 1e-3`。
+三条路的结果必须一致 —— `test_hybrid` 对三条路**各有一条断言**（各 `max|diff| < 1e-3`），
+另外还断言了"该零拷贝时上传字节数为 0、该上传时上传字节数恰好等于权重字节数"。
+这三条以前只有前两条被真正测过（上传路径是照代码"推断"的），v0.11 补齐。

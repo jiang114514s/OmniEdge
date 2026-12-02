@@ -57,6 +57,15 @@ public:
     virtual bool finish(std::string* err) = 0;
 
     virtual double last_op_ms() const = 0;
+
+    // 权重经 staging **上传**到 device-local 的累计字节数。
+    //
+    // 这条接口存在的唯一目的，是让"零拷贝"这个卖点变成可测断言而不是口头承诺：
+    //   * 走 VK_EXT_external_memory_host 零拷贝导入时，它必须恒为 0；
+    //   * 没有该扩展（例如 Adreno 740）走兜底路径时，它必须恰好等于权重字节数，
+    //     而且只在初始化时发生一次（推理期不再搬）。
+    // 单测 test_hybrid 对 mock 后端的两种模式都断言了这两条。
+    virtual uint64_t weights_uploaded_bytes() const { return 0; }
 };
 
 // 工厂：有 Vulkan 时返回真实后端；否则返回 nullptr（调用方退化）。
@@ -64,7 +73,38 @@ std::unique_ptr<AccelBackend> make_vulkan_backend();
 
 // 测试用：把"GPU 工作"交给 CPU 执行，但完整保留调度/分片/异步语义，
 // 用来在没有 GPU 的机器上验证混合调度不会算错、不会死锁。
-std::unique_ptr<AccelBackend> make_mock_backend();
+//
+// zero_copy = true  ：info().zero_copy_capable = true，直接从 host 指针读，weights_uploaded_bytes() == 0
+// zero_copy = false ：模拟 Adreno 740 那种"不支持 VK_EXT_external_memory_host"的设备，
+//                     import 时把权重复制一份（等价于 device-local + staging），
+//                     weights_uploaded_bytes() == 该权重的字节数
+// 两种模式的**数值结果必须与纯 CPU 一致**，test_hybrid 会断言。
+std::unique_ptr<AccelBackend> make_mock_backend(bool zero_copy = true);
+
+// ---------------------------------------------------------------------------
+// host 指针对齐（纯函数，可单测）
+//
+// vkGetMemoryHostPointerPropertiesEXT 要求导入的指针按 minImportedHostPointerAlignment
+// 对齐（真机常见 4 KB ~ 64 KB），而 .omniex 的 payload 只保证 64 B 对齐。
+//
+// 做法不是"不对齐就放弃零拷贝"，而是**向上取整**：
+//   aligned = (ptr + align - 1) / align * align
+//   shift   = aligned - ptr
+//   bytes   = 原 bytes + shift          （保证覆盖到最后 1 字节）
+// 导入 aligned 这段，然后 descriptor 里用 offset = shift，
+// 于是 shader 里的 index 0 仍然对应原始数据的起点 —— 这一点必须做对，
+// 否则每个权重都会整体错位 shift 个字节，输出直接变垃圾。
+//
+// 这个函数单独拎出来的原因：它错了会静默出错数值，而本机没有 Vulkan 无法端到端验证，
+// 所以至少把算术用单测钉死（test_hybrid）。
+// ---------------------------------------------------------------------------
+struct HostImport {
+    uintptr_t aligned_ptr = 0;
+    uint64_t shift = 0;         // 原始指针 → aligned_ptr 的偏移，descriptor offset 必须等于它
+    uint64_t aligned_bytes = 0; // 需要导入的字节数（原 bytes + shift）
+    bool ok = false;
+};
+HostImport align_host_import(const void* ptr, uint64_t bytes, uint64_t align);
 
 // 把 rows 切成 CPU / GPU 两段（纯函数，可单测）。
 struct SplitPlan {

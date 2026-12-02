@@ -31,7 +31,22 @@ struct RunStats {
     int decode_tokens = 0;
     int kv_pages_peak = 0;
 
-    double ttft_ms() const { return prefill_ms; }
+    // ---- 真 TTFT ----
+    // 定义：从"调用 prefill() 喂 prompt"到"第一个 token 的 logits 算完"的总时间，
+    // 也就是 prefill 时间 + 第一次 decode 的时间（用户感知的"第一口气"）。
+    //
+    // 这个字段以前写成 `double ttft_ms() const { return prefill_ms; }` —— 那只是 prefill 的
+    // 耗时，少算了第一次 decode，和 docs/benchmark.md §1 给的定义对不上。现在由 Runner
+    // 内部打点：prefill() 记起点，第一次 decode() 记终点。
+    double first_token_ms = 0.0;
+    bool ttft_measured = false;
+
+    // ---- 进程级测量（只有 Linux/Android 有值，其它平台为 0）----
+    uint64_t rss_before_kb = 0;      // load() 之前
+    uint64_t rss_after_kb = 0;       // load() 之后（验证 mmap 没有 copy 成 2 倍）
+    uint64_t minflt_delta = 0;       // 第一次 prefill 期间的次缺页增量（验证 madvise 预取）
+
+    double ttft_ms() const { return ttft_measured ? first_token_ms : prefill_ms; }
     double tok_per_sec() const {
         return decode_ms > 0 ? decode_tokens * 1000.0 / decode_ms : 0.0;
     }
@@ -76,6 +91,11 @@ public:
     int vocab_size() const { return vocab_size_; }
     int n_threads() const { return pool_ ? pool_->size() : 1; }
     const RunStats& stats() const { return stats_; }
+    // 实际落核（sched_getcpu 采样，-1 = 该平台取不到）。用来验证大核绑定没被调度器改回去。
+    const std::vector<int>& sampled_cpus() const {
+        static const std::vector<int> kEmpty;
+        return pool_ ? pool_->sampled_cpus() : kEmpty;
+    }
     const OmniFile& file() const { return file_; }
     const ThreadPool& pool() const { return *pool_; }
 
@@ -142,6 +162,8 @@ private:
     float* scores_ = nullptr;
 
     RunStats stats_;
+    double ttft_start_ms_ = 0.0;
+    uint64_t minflt_at_prefill_ = 0;   // 第一次 prefill 之前的 minflt 基线
 };
 
 }  // namespace omni

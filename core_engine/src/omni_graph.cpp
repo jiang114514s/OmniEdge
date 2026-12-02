@@ -12,6 +12,7 @@
 #endif
 
 #include "omni/omni_ops.h"
+#include "omni/omni_proc.h"
 
 namespace omni {
 namespace {
@@ -31,6 +32,10 @@ double now_ms() {
 
 bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
                        std::string* err) {
+    // 进程级测量基线：RSS 用来验证 mmap 没有把权重 copy 成两份，
+    // 缺页基线用来验证 madvise(MADV_WILLNEED) 的预取效果（均在 Linux/Android 上有效）
+    stats_.rss_before_kb = proc_rss_kb();
+    minflt_at_prefill_ = proc_minflt();
     if (!file_.open(path, err)) return false;
     const OmniHeader& h = file_.header();
     n_layer_ = static_cast<int>(h.n_layer);
@@ -123,6 +128,8 @@ bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
     bg_.resize(cap * n_ffn);
     bu_.resize(cap * n_ffn);
     bffn_.resize(cap * n_hidden);
+    // load 结束时的 RSS：与 rss_before_kb 的差值应 ≈ 模型文件大小（mmap 只记账、不复制）
+    stats_.rss_after_kb = proc_rss_kb();
     return true;
 }
 
@@ -221,10 +228,12 @@ bool Qwen2Runner::enable_gpu(AccelBackend* backend, std::string* err) {
                      static_cast<double>(out_w_.nbytes) / 1e6);
     }
     hybrid_ = std::make_unique<HybridExecutor>(pool_.get(), backend, 0.75);
+    // 统一走 HybridExecutor::bind（不要在这里直接调 backend->import_weights：
+    // 两条路径各自演化就会像 bind 那样漏掉出参，而且单测覆盖不到）
     const size_t bytes = out_w_.nbytes;
     int handle = -1;
     std::string why;
-    if (!backend->import_weights(out_w_.data, bytes, &handle, &why)) {
+    if (!hybrid_->bind(out_w_.data, bytes, &handle, &why)) {
         if (err) *err = "导入输出层权重失败：" + why;
         hybrid_.reset();
         return false;
@@ -745,15 +754,28 @@ bool Qwen2Runner::prefill(const int32_t* tokens, int n_tokens, std::vector<float
     stats_.prefill_ms = now_ms() - t0;
     stats_.prefill_tokens = n_tokens - start_pos;
     stats_.kv_pages_peak = kv_.pages_peak();
+    // TTFT 的起点：这一轮 generate 开始喂 prompt 的时刻
+    ttft_start_ms_ = t0;
+    // 第一次 prefill 期间的次缺页：验证 madvise(MADV_WILLNEED) 有没有生效
+    if (stats_.minflt_delta == 0 && minflt_at_prefill_ != 0) {
+        const uint64_t now_flt = proc_minflt();
+        if (now_flt >= minflt_at_prefill_) stats_.minflt_delta = now_flt - minflt_at_prefill_;
+    }
     return true;
 }
 
 bool Qwen2Runner::decode(int32_t token, int pos, std::vector<float>* logits) {
     const double t0 = now_ms();
     if (!forward(token, pos, logits)) return false;
-    stats_.decode_ms += now_ms() - t0;
+    const double t1 = now_ms();
+    stats_.decode_ms += t1 - t0;
     stats_.decode_tokens += 1;
     stats_.kv_pages_peak = kv_.pages_peak();
+    // TTFT 的终点：第一个 token 的 logits 算完（= prefill + 第一次 decode）
+    if (!stats_.ttft_measured && ttft_start_ms_ > 0.0) {
+        stats_.first_token_ms = t1 - ttft_start_ms_;
+        stats_.ttft_measured = true;
+    }
     return true;
 }
 

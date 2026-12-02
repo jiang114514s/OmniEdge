@@ -6,13 +6,18 @@
 
 ## 1. 量什么
 
-| 指标 | 定义 | 为什么重要 |
-|---|---|---|
-| TTFT | 从 nativeGenerate 进入，到第一个 token 回调的时间 | 用户感知的"卡不卡"主要由它决定 |
+| 指标 | 定义 | 怎么采 | 为什么重要 |
+|---|---|---|---|
+| TTFT | 从开始喂 prompt 到**第一个 token 的 logits 算完**（= prefill + 第一次 decode） | `RunStats::ttft_ms()`，由 Runner 内部打点（`prefill()` 记起点、第一次 `decode()` 记终点） | 用户感知的"卡不卡"主要由它决定 |
 | decode tok/s | 稳态解码速度（跳过前 3 个 token） | 吞吐，也是"能不能用"的分水岭 |
-| RSS 增量 | 加载前后 `/proc/self/status` 的 VmRSS 差 | 验证 mmap 真的零拷贝（应 ≈ 模型大小，而不是 2×） |
-| 首步缺页 | `/proc/self/stat` 的 minflt 增量 | 验证 madvise 预取生效 |
-| 线程落核 | 每线程 `sched_getcpu()` | 验证大核绑定没被调度器改回去 |
+| RSS 增量 | 加载前后 `/proc/self/status` 的 VmRSS 差 | `omni::proc_rss_kb()`，`omni_cli info` 打印 | 验证 mmap 真的零拷贝（应 ≈ 模型大小，而不是 2×） |
+| 首步缺页 | `/proc/self/stat` 的 minflt 增量 | `omni::proc_minflt()`，`bench-median` 的 JSON 里带 `minflt_delta` | 验证 madvise 预取生效 |
+| 线程落核 | 每线程 `sched_getcpu()` | `ThreadPool::sampled_cpus()`，`omni_cli info` 打印 | 验证大核绑定没被调度器改回去 |
+
+> **这三项以前只有"名词"没有实现**（文档列了指标，代码里既没有采集也没有打印，
+> 真机报告里也明确写着"未采集"）。v0.11 起补齐：`core_engine/src/omni_proc.cpp` 提供
+> `proc_rss_kb()` / `proc_minflt()` / `current_cpu()`，非 Linux 平台返回 0 并打印 `n/a`，
+> 不假装有数据。Windows 上跑 `omni_cli info` 会看到 `rss: n/a（本平台没有 /proc）`。
 
 ## 2. 怎么量（Android）
 
@@ -43,7 +48,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release core_engine && cmake --build build -j
 |---|---|
 | 机型 / SoC | OnePlus PKG110（OP5943L1，PJA110）/ Qualcomm **SM8550**（骁龙 8 Gen 2） |
 | CPU 拓扑 | 8 逻辑核：`4 × 2.016 GHz`（cpu0-3）+ `3 × 2.803 GHz`（cpu4-6）+ `1 × 3.187 GHz`（cpu7） |
-| 物理核去重 | cpu7 与 cpu3 的 `topology/core_id` 均为 **0**（SMT 兄弟线程）→ 实际 4 个物理大核 `[7,4,5,6]` |
+| 物理核去重 | cpu3 = `pkg=1/core_id=0`、cpu7 = `pkg=2/core_id=0` —— **分属不同 cluster，是两颗独立物理核**（不是 SMT 兄弟线程）。只用 `core_id` 去重会误删 cpu3，所以用 `(physical_package_id, core_id)` 复合键 → 大核 `[7,3,4,5,6]` |
 | 内存 | 10.88 GB total / 2.39 GB available |
 | Android 版本 | 15（SDK 35） |
 | ABI | arm64-v8a |
@@ -62,7 +67,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release core_engine && cmake --build build -j
 | 1 | 11041.29 | 2.27 | 单核基线 |
 | 2 | 12176.91 | 2.28 | **无加速**：worker 全部 `Cpus_allowed_list=7` |
 | 4 | 11956.34 | 2.33 | **无加速** |
-| 6 | 11337.74 | 2.17 | 反而变慢（同核争抢） |
+| 6 | 11337.74 | 2.17 | 反而更慢（同一颗核上互相抢） |
 
 **修复后 v2（`big_cores=[7,4,5,6]`，按 core_id 去重 —— 有缺陷，见 §6.2）**
 
@@ -85,6 +90,19 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release core_engine && cmake --build build -j
 | 5 | 3851.84 / 2921.81 | 3.94 / 3.96 |
 
 **对照差值（v0 → v3）**：3 线程 decode **2.28 → 4.60 tok/s（+103%）**，prefill 32 tok **11956 → 3866 ms（-68%）**。
+
+### 3.2b 补上 NEON + 融合 prefill 之后（v0.7 起，同一台机）
+
+上表的 4.60 tok/s 是**纯标量内核**的成绩。v0.7 补上 NEON、v0.8 补上融合多 token prefill 之后：
+
+| 项 | 修复拓扑后（纯标量） | **v0.7 起（NEON）** |
+|---|---:|---:|
+| decode 中位数（4 线程） | 4.60 tok/s（3 线程） | **12.12 tok/s** |
+| decode 峰值 | 5.90（单次） | **15.87**（单次） |
+
+> 数据来源：设备实测记录（见 `CHANGELOG.md` 的 `[0.10.0]` 段与 `docs/device-report/`）。
+> 注意两条口径：**12.12 是 4 线程中位数**、**15.87 是单次峰值**，不要把峰值当中位数引用；
+> 5 线程实测更慢（多出来的是同频核），所以手机端默认 4 线程。
 数值零副作用：修复前后 `logits` 输出 **1,477,790 字节逐字节相同**（`cmp` 验证）。
 采样量说明：每档 1–2 次，抖动约 ±15%，v2/v3 在 4 线程档的差异不足以定论。
 
@@ -115,8 +133,25 @@ prefill 呈严格线性说明当时**测不到**「TTFT 只跟新增 token 相�
 ```
 
 解释：新增 8 个 token 只花 **382 ms**；如果不复用前缀、按 40 个 token 重算，需要约 **1650 ms**（4.3×）。
-每 token 从 41.3 涨到 47.7 ms 也有原因 —— 注意力要多扫 32 个历史位置，**但总时间只跟新增 token 数成正比**，
-这正是设计目标。真机上的 `session` 数字还空着，等下一轮补。
+
+> **上面那句"总时间只跟新增 token 数成正比"是错的，这里保留原文并改正。**
+> v0.11 把 `session` 改成一次跑多个历史长度（`omni_cli session MODEL [new] [p1,p2,...]`），
+> 桌面实测（真实 0.5B，8 线程，每次新增 32 token）：
+>
+> ```json
+> {"prefix": 64,   "new_tokens": 32, "cold_prefill_ms": 2153.0,  "incremental_ms": 1081.1, "per_new_token_ms": 33.8, "cold_per_token_ms": 33.6, "kv_pages": 24}
+> {"prefix": 256,  "new_tokens": 32, "cold_prefill_ms": 8656.1,  "incremental_ms": 1275.0, "per_new_token_ms": 39.8, "cold_per_token_ms": 33.8, "kv_pages": 72}
+> {"prefix": 512,  "new_tokens": 32, "cold_prefill_ms": 19580.4, "incremental_ms": 1528.6, "per_new_token_ms": 47.8, "cold_per_token_ms": 38.2, "kv_pages": 120}
+> {"prefix": 1024, "new_tokens": 32, "cold_prefill_ms": 48325.4, "incremental_ms": 2145.7, "per_new_token_ms": 67.1, "cold_per_token_ms": 47.2, "kv_pages": 216}
+> {"reuse_verdict": "存在随历史增长的开销，前缀复用没吃满", "per_new_token_max_over_min": 1.98}
+> ```
+>
+> 两条结论：
+> 1. **页复用确实生效**：1024 历史时增量只要 2146 ms，冷跑要 48325 ms —— **22.5×**。
+> 2. **但"每新 token 耗时恒定"不成立**：64 → 1024 历史，每新 token 从 33.8 涨到 67.1 ms（1.98×）。
+>    全注意力本身就是 O(历史长度)，页面分配省掉的那部分只是其中一项。
+>    命令里那行 `reuse_verdict` 就是按 `max/min < 1.5` 自动判定并打印的（现在是 `1.98`，判负）。
+> 真机上的 `session` 数字仍空着，等设备复测（命令同上，把模型换成 `qwen05.omniex`）。
 
 ### 3.4 复现命令
 
@@ -143,7 +178,7 @@ for t in /proc/$(pgrep omni_cli_v3|head -1)/task/*; do \
 
 | 项目 | 结果 |
 |---|---|
-| `test_ops`（C++ 单测） | **11/11 通过**（量化/点积/线程池/KV 分页/Arena 对齐）；v0.7.0 起新增向量自检与大核选择 4 项 → **16/16** |
+| `test_ops`（C++ 单测） | **19/19 通过**（量化/点积/线程池/KV 分页/Arena/向量自检/大核选择/整数点积 3 项）；`test_hybrid` **29/29**（分片/零拷贝/上传兜底/标定/回退/对齐算术） |
 | `tests/run_all.py`（Python） | **12/12 通过**（比 README 声称的 11/11 多 1 项） |
 | C++ ↔ numpy 对齐（tiny） | max_abs_diff **5.652e-07**（阈值 1e-4，PASS），top-5 一致 |
 | C++ ↔ numpy 对齐（真实 0.5B） | max_abs_diff **4.125e-05**，mean **8.474e-06**（阈值 1e-4，PASS），top-5 完全一致 |
@@ -157,7 +192,13 @@ for t in /proc/$(pgrep omni_cli_v3|head -1)/task/*; do \
 1. 在 **OnePlus PKG110 / SM8550** 上用 **3~4 线程**，prefill 32 tok **3866 ms**，decode **3.0~4.6 tok/s**（v3 修复后）；
 2. 与「不加绑定」的对照：修复拓扑判定后 3 线程 decode **+103%**、prefill **-68%**（原实现把所有线程钉在 cpu7 单核）；
 3. 与 llama.cpp（同量化 Q4_K_M、4 线程，`/data/local/tmp/lc`）相比仍有数量级差距，
-   差距来源一句话：**`core_engine` 的 ARM 分支是纯标量实现（`omni_ops.cpp` 第 9 行注释「ARM 的 NEON 留在 v0.4」），且 tied embedding 让输出层每 token 都做 151936×896 的 q8_0 标量点积。**
+   差距来源一句话：**当时的 `core_engine` ARM 分支是纯标量实现**，且 tied embedding 让输出层每 token 都做
+   151936×896 的 q8_0 标量点积。
+
+   > **这段是历史记录，结论已在 v0.7 失效**：NEON 内核从 v0.7 起就有（`omni_ops.cpp` 里
+   > `vec_dot_q4_0_neon` / `vec_dot_q8_0_neon` 都在，并带运行时对拍），
+   > 同一台 SM8550 上 decode 中位数已达 **12.12 tok/s**（峰值 15.87）。
+   > 原文保留是为了留下"为什么当初慢"的证据，别当成现状引用。
 
 ## 6. 本次真机跑测暴露的三个缺陷（按严重性）
 
@@ -190,7 +231,7 @@ README 声称的「大核绑定避免调度器把矩阵乘丢到小核」实际�
 
 **修复**：按 `(physical_package_id, core_id)` 复合键去重，读不到字段时保守保留 → `[7,3,4,5,6]`。
 
-### 6.3 ARM 无 NEON，README 的「NEON 实现逐位对齐测试」不成立（严重，性能主因）
+### 6.3 ARM 无 NEON，README 的「NEON 实现逐位对齐测试」不成立（严重，性能主因）—— **v0.7 已修复**
 
 `core_engine/src/omni_ops.cpp:9` 原文：
 
@@ -224,7 +265,7 @@ dev.6 埋了整数点积内核（`vec_dot_q4_0_q8_0` + `matmul_q4_0_q8`），本
 
 单线程更明显：**6.68 → 5.45 tok/s（-18%）**。
 
-### 7.2 逐形状（单线程，单位 ms，`build/bench_shapes.cpp`）
+### 7.2 逐形状（单线程，单位 ms，`tools/bench_shapes.cpp`）
 
 | rows × cols | 浮点单行 | 整数 4 行 | 浮点 8 行 | 整数 vs 浮点单行 |
 |---|---:|---:|---:|---:|
@@ -232,10 +273,15 @@ dev.6 埋了整数点积内核（`vec_dot_q4_0_q8_0` + `matmul_q4_0_q8`），本
 | 128 × 896（k/v 投影） | 0.04 | 0.04 | 0.05 | **+5%** |
 | 4864 × 896（gate/up） | 0.64 | 0.73 | 0.82 | **+14%** |
 | 896 × 4864（down） | 0.82 | 0.96 | 0.96 | **+17%** |
-| 896 × 151936（超宽行） | 30.63 | **24.59** | 41.22 | **-20%** |
+| 896 × 151936（超宽行，**数字不稳定**） | 30.1 ~ 92.4 | 34.5 ~ 92.9 | 82.6 ~ 114.8 | **+5% ~ +181%** |
 
-只有 cols=151936 那种超宽行整数才赢 —— 那时是内存带宽受限，读 18 字节/32 权重
-比读 128 字节/32 权重的浮点路径省得多。
+> **关于最后一行必须说清楚**：同一份二进制连跑三次，float1row 量到 30.1 / 36.1 / 92.4 ms，
+> int4row 量到 34.5 / 37.8 / 84.6 ms —— 波动 3 倍，**这一行不能作为结论**。
+> 原因是该形状的权重 76 MB + 输入 608 KB 远超 L2/L3 舒适区，测量对同机其它负载极度敏感。
+> 早先有一版记录写"超宽行整数快 20%"，那是把某一次的低谷值当成了稳定值，已删除。
+>
+> 稳定的结论只有 cols=896 的三行：整数在 x86 上**略亏 5~17%**，这也是 x86 默认关整数路径的依据。
+> 想要自己复核：`tools/bench_shapes.cpp`（`-O2 -mavx2 -mfma` 编一份，跑三遍看波动）。
 
 ### 7.3 为什么 x86 不划算（机理，不是玄学）
 

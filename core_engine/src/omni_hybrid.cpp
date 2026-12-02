@@ -49,13 +49,16 @@ HybridExecutor::HybridExecutor(ThreadPool* pool, AccelBackend* accel, double gpu
     // 是否零拷贝记录在 accel_->info().zero_copy_capable 里，由调用方决定要不要提示。
 }
 
-bool HybridExecutor::bind(int key, const void* host_ptr, size_t bytes, std::string* err) {
-    (void)key;
+bool HybridExecutor::bind(const void* host_ptr, size_t bytes, int* handle, std::string* err) {
     if (!gpu_enabled()) {
         if (err) *err = "GPU 未启用";
         return false;
     }
-    return accel_->import_weights(host_ptr, bytes, &key, err);
+    if (!handle) {
+        if (err) *err = "handle 为空";
+        return false;
+    }
+    return accel_->import_weights(host_ptr, bytes, handle, err);
 }
 
 void HybridExecutor::calibrate(int key, const void* w, DType dtype, const float* x, float* y,

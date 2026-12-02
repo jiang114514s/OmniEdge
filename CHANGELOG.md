@@ -2,6 +2,105 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.2] - 2026-12-02
+
+> 这一版是**文档对账版**：把 README / ARCHITECTURE / docs 里所有可验证的技术断言
+> 逐条对着代码核了一遍。核出来两类问题 —— **写了但其实没实现的**、**写错了的**。
+> 前者补实现，后者改文字。不删问题、不留"期望"当结论。
+
+### Added — 五个"文档里有、代码里没有"的东西，现在都真有了
+
+1. **`benchmark.md` §1 的三项度量**（VmRSS 增量 / 首步缺页 / 每线程落核）以前只是名词，
+   真机报告里还明确写着"未采集"。新增 `core_engine/src/omni_proc.cpp`：
+   `proc_rss_kb()` / `proc_minflt()` / `current_cpu()`；`ThreadPool` 在干活时用
+   `sched_getcpu()` 采样实际落核（`sampled_cpus()`），`omni_cli info` 打印
+   `rss before/after` 与 `落核: [...] (affinity 想绑的: [...])`。非 Linux 平台返回 0 并打 `n/a`。
+2. **真 TTFT**。`RunStats::ttft_ms()` 以前是 `return prefill_ms;` —— 少算第一次 decode，
+   与 `benchmark.md` 给的定义不符。现在 `prefill()` 记起点、第一次 `decode()` 记终点；
+   `bench-median` 的 JSON 多打一行 `{"ttft_ms": …, "minflt_delta": …}`。
+3. **Vulkan 的第三条路真的被测了**。`vulkan.md` 早就写"三条路的结果必须一致"，
+   实际只测了零拷贝与纯 CPU 两条，上传兜底是"照代码推断"的。现在 mock 后端有
+   零拷贝/无 host-import 两种模式，接口加 `weights_uploaded_bytes()`，断言：
+   零拷贝时上传字节数 **== 0**；上传模式时 **== 权重字节数**（且只一次），并且**读的是副本**。
+4. **host 指针对齐真的实现了**。`vulkan.md` 说"加载器把 base 向上取整"，代码里其实是
+   "不对齐就放弃零拷贝"。新增纯函数 `align_host_import()`（取整 + 算 shift），
+   Vulkan 导入路径按 shift 设 `descriptor offset`（漏了这行不会报错，只会让权重整体错位），
+   5 条单测钉死算术。
+5. **`--selftest` 落盘 `runs/selftest/report.json`**。`training.md` 引用的这个产物以前不存在。
+   现在写三组消融的终点 loss / 抖动 / 单调占比 / 尖峰 / R²。
+
+### Fixed — 三个"写了但没生效"的代码
+
+- **`/proc/cpuinfo CPU part` 兜底是死代码**：`android_app/.../cpu_affinity.cpp` 里定义了
+  `is_big_arm_part()` 却**从未被调用**。现在落到真正做决策的地方
+  （`core_engine/src/omni_affinity.cpp: select_big_by_cpu_part()`），`detect_topology()` 在
+  读不到 cpufreq 时先试它，再退"全部核"。JNI 只负责展示 `fallback_part=[...]`。
+- **JNI 日志打错了字段**：`kv_pages_peak_alloc=%d` 后面传的是 `pool().size()`（线程数）。
+  改为打印 `rss=<KB>` 与 `cpus=[...]`。
+- **发版闸门自己有解码 bug**：`subprocess.run(text=True)` 在 Windows 上按 cp936 解 UTF-8 中文输出，
+  直接抛 `UnicodeDecodeError`。已显式指定 `encoding="utf-8", errors="replace"`。
+
+### Added — `release.py` 三条闸门补齐（`release-policy.md` 写了但没实现）
+
+| 策略条款 | 以前 | 现在 |
+|---|---|---|
+| `dev` 前跑 C++ 单测 | 只跑 preflight + Python | `cpp_gate()`：找到 `test_ops`/`test_hybrid` 就执行，非 0 退出即拒绝发版；一个都没有会打 `[warn] 闸门等于没生效` |
+| `official` 前查"本轮 dev 的 CI" | 只查最新一次 run | 逐个 dev 的 tag commit 去比对 CI 结论，任一不是 success 就拒绝 |
+| 出正式版后"保留最近 3 个 dev" | 无实现 | `trim_dev_releases()`：删更早的 release + tag |
+
+实测（本机）：`PASS C++ 单元测试` / `PASS C++ 混合调度测试` / `tests/run_all.py: PASS` → `GATE_OK`。
+
+### Changed — 文档修正清单（逐条都对到了代码行）
+
+| 文件 | 原话 | 改成 |
+|---|---|---|
+| README | `mmap(PROT_READ, MAP_SHARED \| MAP_POPULATE)` | 代码是 `PROT_READ, MAP_SHARED` + `madvise(MADV_WILLNEED)`，**不用 MAP_POPULATE**（会卡住冷启动） |
+| README | "prefill 按 256-token 块并行" / "KV 页 256" | 实际 `kPageTokens=128`；prefill 分块 = `batch_cap`（x86 8 / ARM 64） |
+| README | "TTFT 只跟新增 token 数相关，不跟历史长度相关" | **错**：`session` 实测 64→1024 历史，每新 token 33.8→67.1 ms（1.98×）。页复用确实省 22.5×，但注意力是 O(历史) |
+| README | "worker 线程 `pthread_setaffinity_np`" | `sched_setaffinity(0, …)`（全仓无 `pthread_setaffinity_np`） |
+| README | "GPU 失败后结果与纯 CPU **逐元素一致**" | 断言实际是 `max\|diff\| < 1e-3` |
+| README | "不支持外部内存 → 纯 CPU" | dev.6 起是"一次性上传继续用 GPU"，三级退化 |
+| README | "产物 ≈ 380 MB + fp32 embedding 例外" | **351.0 MB**，embed/lm_head 走 **Q8_0** |
+| README | "240 步 loss 4.9077→2.1892，单调 94.1%，R² 0.9641" | 无产物可对账，改为 `report.json` 的实测值（A/B/C 三组全列） |
+| README | "C++ 单测 11/11" | `test_ops` **19/19**、`test_hybrid` **29/29** |
+| README | "3 线程 decode 4.60 / prefill 3866 ms" | 3866 ms 是 **4 线程**的中位数；3 线程是 **4733 ms** |
+| README | `./gradlew :app:assembleDebug` | 仓库没有 wrapper，改成先 `gradle wrapper --gradle-version 8.7` |
+| README | JNI 日志 `threads=6 big_cores=[4,5,6,7] mmap=on kv_pages=64` | 实际格式 `loaded: threads=… big_cores=<个数> mmap=<MB> rss=<KB> cpus=[…]` |
+| README | Roadmap 把 NEON 记在 v0.3 | NEON 是 **v0.7** 补的 |
+| ARCHITECTURE | 目录项含 `scale_dtype`；有 `rope` 预计算表；`embed/lm_head` 用 **Q6_K** | `DType` 只有 F32/F16/Q4_0/Q8_0，**没有 Q6_K**，也没有 rope 表、没有 scale_dtype 字段 |
+| ARCHITECTURE | "运行时可以只把需要的张量页映射进来" | **没实现**：整文件一次 mmap + 按 tensor madvise |
+| ARCHITECTURE | "临时张量来自预分配 arena" | 引擎用的是预分配的 `std::vector` 缓冲；`Arena` 只在单测里 |
+| ARCHITECTURE | G5 "抖动 < 3%" | `assert_smoothness` 的阈值是 `5e-2` |
+| ARCHITECTURE | 内存表 380 MB / "24 MB 激活" / "RSS 增量实测 334 MB" | 351 MB；激活缓冲约 5 MB（原算式只有 19 KB）；**VmRSS 当时没采集**，334 MB 是文件大小输出的误读 |
+| ARCHITECTURE | `n_threads = min(4,big) + 1（采样/IO）` | 没有额外的 +1 采样线程 |
+| ARCHITECTURE | 图路径 `../docs/assets/selftest_loss.png` | 断链，改为 `docs/assets/…` |
+| benchmark | `test_ops` 11/11、16/16 | **19/19**；另补 `test_hybrid` 29/29 |
+| benchmark | §6.3 "ARM 无 NEON"被当成现状引用 | 标注 **v0.7 已修复**，并补 §3.2b 的 NEON 后数字（12.12 tok/s 中位数 / 15.87 峰值） |
+| benchmark | "896×151936 整数快 20%" | **数字不稳定**（同一二进制三次跑 34.5/37.8/84.6 ms），结论删除，只保留 cols=896 的三行稳定值 |
+| benchmark | `build/bench_shapes.cpp` | 该文件不存在；现在**真的**在 `tools/bench_shapes.cpp`，可直接编 |
+| vulkan | "mock 端到端 `max\|diff\| = 0`" | 实际断言值 **2.9e-06** |
+| vulkan | "FFN/注意力投影 CPU（**可切 GPU**）" | 只有输出层被导入；"可切"是没实现的说法，已改 |
+| real-model | "默认取 32" + 三处 batch 数互相矛盾 | 引擎默认按架构分（x86 8 / ARM 64），CLI 用 `OMNI_BATCH` 覆盖为 64；表里量的是 8/16/32 |
+| real-model | "§6 还没做的：SIMD / prefill 批量化 / 手机数字" | 三项**都已完成**，标注状态并给出数字 |
+| android | 模型 380 MB / `mmap=372MB` | 351.0 MB / 实际日志格式 |
+| android | TTFT 期望 300~600 ms | 那是**目标值**；实测 **3533 ms**（纯标量），未达成 —— 写清楚 |
+| android | "/proc/cpuinfo 兜底已实现" | 当时是死代码，v0.11 才真正实现 |
+| training | 消融数字手抄、`report.json` 不存在 | 改为 `runs/selftest/report.json` 的实测值；并指出 **B/C 单调占比 89% 低于 0.90 门槛**，所以自检不套线上阈值 |
+| release-policy | 三条闸门 + "保留最近 3 个" | 见上表，已实现 |
+| roadmap | 真机 benchmark 未勾选 | 已勾选；并注明 NEON/融合 prefill/Vulkan/整数点积 都是计划外新增 |
+| build | 单测输出 11 条 | 19 条（补整数点积 3 条），并给出 `test_hybrid` 的编译命令 |
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `test_ops` | 19/19 |
+| `test_hybrid` | **29/29**（新增：零拷贝/上传双路径、`bind` 出参、标定、对齐算术 5 条） |
+| `tests/run_all.py` | 12/12 |
+| 发版闸门 | `GATE_OK`（C++ 两条 + Python 12 条全过） |
+| `omni_cli info` | 新增 `rss` / `落核` 两行；Windows 打 `n/a` 而不是假数字 |
+| `omni_cli bench-median` | 新增 `ttft_ms` / `minflt_delta` 一行 JSON |
+| `train_omni.py --selftest` | 新增 `runs/selftest/report.json`（含三组消融全字段） |
 ## [0.11.0-dev.1] - 2026-12-02
 
 ### Fixed — 发布工具的两个 bug（都是发 v0.10.0 时暴露的）

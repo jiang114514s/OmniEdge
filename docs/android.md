@@ -10,7 +10,7 @@
 | ADB | 任意新版 | `adb devices` 能看到设备 |
 | Android Studio | Hedgehog+ | 或者只装命令行 SDK + NDK 26.1 |
 | NDK | 26.1.10909125 | `app/build.gradle.kts` 里写死的版本 |
-| 模型文件 | `qwen2.5-0.5b-int4.omniex` | 用 `converter/convert.py` 生成，约 380 MB |
+| 模型文件 | `qwen2.5-0.5b-int4.omniex` | 用 `converter/convert.py` 生成，**实测 350,982,976 字节 = 351.0 MB**（原文写 380 MB 是估算值，改实测） |
 
 ## 1. 转模型（在 PC 上做一次）
 
@@ -51,9 +51,13 @@ adb logcat -s Omni:V
 首次启动期望看到（数字随机型变化）：
 
 ```
-loaded: threads=4 big_cores=4 mmap=372MB ...
-layers=24 hidden=896 heads=14/2 vocab=151936 threads=4 big_cores=4 mmap=372MB kv=2pages
+I/Omni: loaded: threads=4 big_cores=5 mmap=334 MB rss=345612 KB cpus=[7,4,5,6]
 ```
+
+字段含义（v0.11 起就是这一行，之前文档里的 `mmap=372MB / kv=2pages` 与实际格式对不上）：
+`big_cores` = 聚类出的大核**个数**，`mmap` = 文件大小，
+`rss` = 加载后进程 VmRSS（应≈文件大小；接近 2× 说明权重被 copy 了），
+`cpus` = 每个 worker 用 `sched_getcpu()` 采样到的**实际**落核。
 
 点 **BENCH** 会打印：
 
@@ -66,17 +70,18 @@ layers=24 hidden=896 heads=14/2 vocab=151936 threads=4 big_cores=4 mmap=372MB kv
 
 | 指标 | 期望量级（0.5B Q4_0，4 大核） | 偏低时看哪里 |
 |---|---|---|
-| TTFT（32 token prompt） | 300~600 ms | `big_cores` 是否为 0；是否触发了热降频 |
-| decode | 3~8 tok/s | 线程数是否 = 4；是否被小核抢走 |
-| RSS 增量 | ≈ 文件大小（380 MB） | 若翻倍说明有 memcpy（`omniex_loader` 的 mmap 没生效） |
-| kv_pages_peak | 随对话轮次增长，不随历史长度暴涨 | 页复用是否命中（`reset(keep_prefix)`） |
+| TTFT（32 token prompt） | **实测 3533 ms（纯标量时代）**；原文写的 300~600 ms 是**目标值，未达成** | `big_cores` 是否为 0、是否热降频；`omni_cli info` 看实际落核 |
+| decode | **12.12 tok/s**（4 线程中位数，NEON 后）；纯标量时代 3~5 | 线程数是否 = 4；实际落核是否都在大核 |
+| RSS 增量 | ≈ 文件大小（**351 MB**） | 接近 2× 说明有 memcpy；用 `omni_cli info` 的 `rss before/after` 看 |
+| 首步缺页 | `bench-median` 输出里的 `minflt_delta` | 偏大说明 `madvise(MADV_WILLNEED)` 预取没生效 |
+| kv_pages_peak | 随历史线性增长（**128 token/页**），增量 prefill 只算新页 | 页复用是否命中（`nativeReset(keepPrefix)`） |
 
 ## 5. 排查表
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | `加载失败：模型不存在` | 路径不对（Android 11+ 只能读写 app-specific 目录） | 用 `/sdcard/Android/data/com.omniedge.demo/files/` |
-| 日志没有 `big_cores` | 厂商内核没暴露 cpufreq | 走 `/proc/cpuinfo` 的 `CPU part` 兜底（已实现，见 `cpu_affinity.cpp`） |
+| 日志没有 `big_cores` 或 `max_freq=unknown` | 厂商内核没暴露 cpufreq | 走 `/proc/cpuinfo` 的 `CPU part` 兜底 —— **v0.11 才真正实现**（`core_engine/src/omni_affinity.cpp: select_big_by_cpu_part()`；此前它只存在于 `cpu_affinity.cpp` 且**从未被调用**，是死代码）。JNI 的 `nativeTopology()` 会打印 `fallback_part=[...]` 供核对 |
 | 输出全是乱码 | 走了字节级占位分词器 | 确认 META 里的 `tokenizer.json` 存在（`verify_omniex.py` 会检查 `json` 字段） |
 | 一跑就闪退 | JNI 方法签名与 Kotlin 不一致 | 先在 PC 上跑 `make jni-check`（桩头文件能抓签名错误） |
 | 第 2 轮对话变慢 | KV 页没复用 | 检查 `nativeReset` 的 `keepPrefix` 是否传了 prompt 长度 |

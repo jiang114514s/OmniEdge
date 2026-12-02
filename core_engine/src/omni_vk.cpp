@@ -248,11 +248,16 @@ public:
         if (!info_.zero_copy_capable) {
             return upload_weights(host_ptr, bytes, handle, err);
         }
+        // 对齐：向上取整而不是"不满足就放弃零拷贝"（详见 omni_accel.h: align_host_import）。
+        // shift 会作为 descriptor 的 buffer offset 用，shader 的 index 0 才对得上原始数据。
         const uint64_t align = info_.min_host_align ? info_.min_host_align : 4096;
-        if (reinterpret_cast<uintptr_t>(host_ptr) % align != 0) {
-            // 对齐不满足时不报死，直接走上传兜底（比整条 GPU 路径作废要好）
-            return upload_weights(host_ptr, bytes, handle, err);
+        const HostImport hi = align_host_import(host_ptr, bytes, align);
+        if (!hi.ok) {
+            if (err) *err = "host 指针为空或字节数为 0";
+            return false;
         }
+        const void* aligned_host = reinterpret_cast<const void*>(hi.aligned_ptr);
+        const size_t aligned_bytes = static_cast<size_t>(hi.aligned_bytes);
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkMemoryHostPointerPropertiesEXT props{
@@ -263,14 +268,14 @@ public:
             return false;
         }
         if (pfn_get_props(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                          host_ptr, &props) != VK_SUCCESS) {
+                          aligned_host, &props) != VK_SUCCESS) {
             if (err) *err = "vkGetMemoryHostPointerPropertiesEXT 失败";
             return false;
         }
 
         Buffer buf;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = bytes;
+        bi.size = aligned_bytes;
         bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (vkCreateBuffer(device_, &bi, nullptr, &buf.buffer) != VK_SUCCESS) {
@@ -282,7 +287,7 @@ public:
 
         VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
         import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-        import.pHostPointer = const_cast<void*>(host_ptr);
+        import.pHostPointer = const_cast<void*>(aligned_host);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.pNext = &import;
         ai.allocationSize = req.size;
@@ -301,6 +306,7 @@ public:
         }
         vkBindBufferMemory(device_, buf.buffer, buf.memory, 0);
         buf.bytes = bytes;
+        buf.desc_offset = hi.shift;      // shader index 0 == 原始数据起点
 
         std::lock_guard<std::mutex> lk(mu_);
         const int id = next_handle_++;
@@ -406,6 +412,7 @@ public:
 
         buf.bytes = bytes;
         buf.zero_copy = false;
+        uploaded_bytes_ += bytes;      // 供单测断言"非零拷贝路径确实上传过、且只上传一次"
         std::lock_guard<std::mutex> lk(mu_);
         const int id = next_handle_++;
         weights_[id] = buf;
@@ -456,7 +463,7 @@ public:
             if (err) *err = "vkAllocateDescriptorSets 失败";
             return false;
         }
-        VkDescriptorBufferInfo infos[3] = {{w.buffer, 0, VK_WHOLE_SIZE},
+        VkDescriptorBufferInfo infos[3] = {{w.buffer, w.desc_offset, VK_WHOLE_SIZE},
                                           {hx->buffer, 0, VK_WHOLE_SIZE},
                                           {hy->buffer, 0, VK_WHOLE_SIZE}};
         VkWriteDescriptorSet writes[3]{};
@@ -527,6 +534,7 @@ public:
     }
 
     double last_op_ms() const override { return last_ms_; }
+    uint64_t weights_uploaded_bytes() const override { return uploaded_bytes_; }
 
 private:
     struct Buffer {
@@ -534,6 +542,9 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         size_t bytes = 0;
         bool zero_copy = true;
+        // 零拷贝导入时为了满足 minImportedHostPointerAlignment 做的向上取整偏移，
+        // descriptor 的 buffer offset 必须等于它，否则整个权重会错位。
+        uint64_t desc_offset = 0;
     };
     struct HostBuffer {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -653,6 +664,7 @@ private:
     std::mutex mu_;
     std::map<int, Buffer> weights_;
     int next_handle_ = 1;
+    uint64_t uploaded_bytes_ = 0;
 };
 
 }  // namespace

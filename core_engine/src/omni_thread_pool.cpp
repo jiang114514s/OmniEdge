@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "omni/omni_proc.h"
+
 // 用 -DOMNI_TP_DEBUG 编译可看到每次派发/唤醒的时序（排查死锁用，默认不输出）
 #ifdef OMNI_TP_DEBUG
 #define TP_LOG(...) do { std::fprintf(stderr, "[tp] " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
@@ -17,6 +19,7 @@ ThreadPool::ThreadPool(int n_threads, bool pin_big_cores) {
     topo_ = detect_topology();
     if (n_threads <= 0) n_threads = recommend_threads(topo_);
     n_threads_ = std::max(1, n_threads);
+    sampled_cpus_.assign(static_cast<size_t>(n_threads_), -1);
 
     // worker 0 = 调用线程；这里只创建 n_threads_ - 1 个后台线程。
     // 注意：先把 affinity 算好再起线程，避免线程读到尚未写入的 vector（数据竞争）。
@@ -51,6 +54,11 @@ ThreadPool::~ThreadPool() {
 }
 
 void ThreadPool::run_segment(int index) {
+    // 采样"我这一趟实际在哪个核上跑"。只由 index 号对应的线程写自己那一格，
+    // 所以不需要锁；读端在 parallel_for 返回之后（有 mutex 的 happens-before）。
+    if (index >= 0 && index < static_cast<int>(sampled_cpus_.size())) {
+        sampled_cpus_[static_cast<size_t>(index)] = current_cpu();
+    }
     const int64_t per = (job_total_ + n_threads_ - 1) / n_threads_;
     const int64_t begin = std::min(job_total_, per * index);
     const int64_t end = std::min(job_total_, begin + per);

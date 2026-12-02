@@ -75,6 +75,31 @@ int cmd_info(omni::Qwen2Runner& runner) {
     std::printf("]  max_freq=%d MHz\n", topo.max_freq_khz / 1000);
     std::printf("threads   : %d (mapped: caller + %d workers)\n", runner.n_threads(),
                 runner.n_threads() - 1);
+
+    // ---- 进程级测量（docs/benchmark.md §1 列的三项，之前只有"名词"没有实现）----
+    const omni::RunStats& st = runner.stats();
+    if (st.rss_before_kb || st.rss_after_kb) {
+        const double fsz = static_cast<double>(runner.file().file_size()) / 1024.0;
+        std::printf("rss       : before=%.1f MB after=%.1f MB (+%.1f MB)  file=%.1f MB\n",
+                    st.rss_before_kb / 1024.0, st.rss_after_kb / 1024.0,
+                    (static_cast<double>(st.rss_after_kb) - static_cast<double>(st.rss_before_kb)) / 1024.0,
+                    fsz / 1024.0);
+        std::printf("            ^ 增量应≈文件大小；接近 2× 就说明权重被 copy 了，mmap 没生效\n");
+    } else {
+        std::printf("rss       : n/a（本平台没有 /proc）\n");
+    }
+    const std::vector<int>& cpus = runner.sampled_cpus();
+    if (!cpus.empty()) {
+        std::printf("落核      : [");
+        for (size_t i = 0; i < cpus.size(); ++i) {
+            if (cpus[i] < 0) std::printf("%s?", i ? "," : "");
+            else std::printf("%s%d", i ? "," : "", cpus[i]);
+        }
+        std::printf("]  (affinity 想绑的: [");
+        const std::vector<int>& aff = runner.pool().affinities();
+        for (size_t i = 0; i < aff.size(); ++i) std::printf("%s%d", i ? "," : "", aff[i]);
+        std::printf("])\n");
+    }
     return 0;
 }
 
@@ -190,28 +215,54 @@ int cmd_gen(omni::Qwen2Runner& runner, const std::string& csv, int max_tokens, f
 // 会话模式：验证"TTFT 只与新增 token 相关"（真机报告 §3.3 的待验证项）。
 //   omni_cli session MODEL prefix_len new_len
 // 第一步冷启动 prefill prefix 个 token；第二步 reset(keep=prefix) 后只算 new 个 token。
-int cmd_session(omni::Qwen2Runner& runner, int prefix_len, int new_len) {
+// 一次会话前缀复用测试：给定若干 prefix 长度，各做一次"冷 prefill + 增量 prefill"，
+// 看**每个新 token 的耗时**是否随历史长度变化。
+// README 里"TTFT 只跟新增 token 数相关，不跟历史长度相关"这句话，就是由这条命令验证的 ——
+// 没有这张表，那句话只是设计意图。
+int cmd_session(omni::Qwen2Runner& runner, const std::vector<int>& prefixes, int new_len) {
     const int vocab = runner.vocab_size();
-    std::vector<int32_t> ids(static_cast<size_t>(prefix_len + new_len));
-    for (int i = 0; i < prefix_len + new_len; ++i) {
+    const int max_prefix = prefixes.empty() ? 64 : *std::max_element(prefixes.begin(), prefixes.end());
+    std::vector<int32_t> ids(static_cast<size_t>(max_prefix + new_len));
+    for (int i = 0; i < max_prefix + new_len; ++i) {
         ids[static_cast<size_t>(i)] = (i * 7 + 11) % vocab;
     }
     std::vector<float> logits;
+    std::vector<double> per_token;
 
-    const double t0 = now_ms();
-    if (!runner.prefill(ids.data(), prefix_len, &logits)) return 1;
-    const double cold_ms = now_ms() - t0;
+    for (int prefix_len : prefixes) {
+        // 每一轮都从干净状态开始：冷 prefill 前 prefix 个 token
+        runner.reset(0);
+        const double t0 = now_ms();
+        if (!runner.prefill(ids.data(), prefix_len, &logits)) return 1;
+        const double cold_ms = now_ms() - t0;
 
-    runner.reset(prefix_len);                    // 保留前 prefix 个位置的 KV 页
-    const double t1 = now_ms();
-    if (!runner.prefill(ids.data(), prefix_len + new_len, &logits, prefix_len)) return 1;
-    const double inc_ms = now_ms() - t1;
+        // 关键一步：保留前 prefix 个位置的 KV 页，只算新来的 new_len 个 token
+        runner.reset(prefix_len);
+        const double t1 = now_ms();
+        if (!runner.prefill(ids.data(), prefix_len + new_len, &logits, prefix_len)) return 1;
+        const double inc_ms = now_ms() - t1;
 
-    std::printf("{\"prefix\": %d, \"new_tokens\": %d, \"cold_prefill_ms\": %.1f, "
-                "\"incremental_ms\": %.1f, \"per_new_token_ms\": %.1f, "
-                "\"cold_per_token_ms\": %.1f, \"kv_pages\": %d}\n",
-                prefix_len, new_len, cold_ms, inc_ms, inc_ms / new_len, cold_ms / prefix_len,
-                runner.stats().kv_pages_peak);
+        per_token.push_back(inc_ms / new_len);
+        std::printf("{\"prefix\": %d, \"new_tokens\": %d, \"cold_prefill_ms\": %.1f, "
+                    "\"incremental_ms\": %.1f, \"per_new_token_ms\": %.1f, "
+                    "\"cold_per_token_ms\": %.1f, \"kv_pages\": %d}\n",
+                    prefix_len, new_len, cold_ms, inc_ms, inc_ms / new_len, cold_ms / prefix_len,
+                    runner.stats().kv_pages_peak);
+    }
+
+    // 判据：增量 prefill 的"每 token 耗时"不应随历史长度显著增长。
+    // 这里用 max/min 比值，> 1.5 就说明前缀复用没生效（或 KV 页被反复重建）。
+    double lo = per_token.empty() ? 0.0 : per_token.front();
+    double hi = lo;
+    for (double v : per_token) {
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+    const double ratio = lo > 0.0 ? hi / lo : 0.0;
+    std::printf("{\"reuse_verdict\": \"%s\", \"per_new_token_max_over_min\": %.2f}\n",
+                ratio > 0.0 && ratio < 1.5 ? "前缀复用生效：每新 token 耗时不随历史增长"
+                                           : "存在随历史增长的开销，前缀复用没吃满",
+                ratio);
     return 0;
 }
 
@@ -302,6 +353,12 @@ int cmd_bench_repeat(omni::Qwen2Runner& runner, int prefill_tokens, int decode_t
                 "\"tok_per_sec_max\": %.2f, \"threads\": %d}\n",
                 prefill_tokens, decode_tokens, repeat, pre.front(), median(pre),
                 tps.front(), median(tps), tps.back(), runner.n_threads());
+    // 真 TTFT（prefill + 第一次 decode）与次缺页增量：这两个数是 docs/benchmark.md 的口径，
+    // 之前一个是"prefill 冒充 TTFT"，另一个根本没采集。
+    const omni::RunStats& st = runner.stats();
+    std::printf("{\"ttft_ms\": %.1f, \"ttft_measured\": %s, \"minflt_delta\": %llu}\n",
+                st.ttft_ms(), st.ttft_measured ? "true" : "false",
+                (unsigned long long)st.minflt_delta);
     return 0;
 }
 
@@ -454,7 +511,7 @@ int main(int argc, char** argv) {
                     "  omni_cli run    MODEL.omniex \"text\" [max_tokens]\n"
                     "  omni_cli bench  MODEL.omniex [prefill] [decode]\n"
                     "  omni_cli logits  MODEL.omniex [token_id ...]\n"
-                    "  omni_cli session MODEL.omniex [prefix] [new]   # 验证 KV 前缀复用\n"
+                    "  omni_cli session MODEL [new] [p1,p2,...]       # 验证 KV 前缀复用（TTFT 不随历史增长）\n"
                     "  omni_cli bench-median MODEL [pre] [dec] [n]    # 多次取中位数（推荐）\n"
                     "  omni_cli kernel-bench [hidden] [ffn] [vocab] [reps]  # 不加载模型，直接量内核\n");
         return 2;
@@ -533,9 +590,26 @@ int main(int argc, char** argv) {
         return cmd_gen(runner, csv, max_tokens, temp);
     }
     if (cmd == "session") {
-        const int p = argc > 3 ? std::atoi(argv[3]) : 32;
-        const int n = argc > 4 ? std::atoi(argv[4]) : 8;
-        return cmd_session(runner, p, n);
+        // omni_cli session MODEL [new_len] [prefix1,prefix2,...]
+        const int new_len = argc > 3 ? std::atoi(argv[3]) : 32;
+        std::vector<int> prefixes;
+        if (argc > 4) {
+            std::string spec = argv[4];
+            size_t pos = 0;
+            while (pos <= spec.size()) {
+                const size_t comma = spec.find(',', pos);
+                const std::string tok = spec.substr(pos, comma == std::string::npos ? std::string::npos
+                                                                                  : comma - pos);
+                if (!tok.empty()) {
+                    const int v = std::atoi(tok.c_str());
+                    if (v > 0) prefixes.push_back(v);
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        if (prefixes.empty()) prefixes = {64, 256, 512, 1024};
+        return cmd_session(runner, prefixes, new_len < 1 ? 1 : new_len);
     }
     if (cmd == "bench" || cmd == "bench-median") {
         const int pre = argc > 3 ? std::atoi(argv[3]) : 32;

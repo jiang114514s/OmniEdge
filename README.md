@@ -48,16 +48,43 @@
 - **零拷贝**：`VK_EXT_external_memory_host` 把 mmap 的 `.omniex` 页直接导入 `VkBuffer`，权重一次都不搬。
 - **自动标定**：手机 GPU/CPU 吞吐比从 0.3 到 5 都有，固定切分会让弱 GPU 成为瓶颈
   （mock 实测 12.6 → 9.9 tok/s）；标定后按实测吞吐分配行数。
-- **不卡壳**：无 Vulkan / 无 `.spv` / 不支持外部内存 → 自动纯 CPU；GPU 半路失败 → 一次回退并永久禁用，
-  结果与纯 CPU 逐元素一致（单测断言）。
+- **三级退化，全程不抛异常**：① 支持 `VK_EXT_external_memory_host` → mmap 页直接导入，零拷贝；
+  ② 没有该扩展（如 Adreno 740）→ device-local + staging **一次性上传**，推理期仍零拷贝（dev.6 起）；
+  ③ 没有 Vulkan / 初始化失败 → 纯 CPU。GPU 半路失败则一次回退并永久禁用。
+  三种路径的结果都在 `test_hybrid` 里断言与纯 CPU 一致（`max|diff| < 1e-3`），
+  零拷贝与上传两条各有独立断言 —— **不是"推断成立"，是跑过的**。
 
 详见 [`docs/vulkan.md`](docs/vulkan.md)。
 
 #### 1. 极致极速 —— 多核 + mmap + KV Cache 三件套同时开
 
-- **大核绑定**：启动时读 `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`，把 worker 线程 `pthread_setaffinity_np` 钉到最高频核心上，避免调度器把矩阵乘丢到小核。
-- **零拷贝 mmap**：`.omniex` 里每个 tensor 都是 64 字节对齐、按 layer 连续排布，`mmap(MAP_POPULATE | MAP_SHARED)` 直接映射成只读页，冷启动不需要“加载模型”这一步。
-- **KV Cache 分页 + 复用**：prefill 阶段按 256-token 块并行计算并预分配 KV 页；多轮对话只增量写新页，**TTFT 只跟新增 token 数相关**，不跟历史长度相关。
+- **大核绑定**：启动时读 `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`，
+  按"与已纳入最低频落差 ≤15%"聚类出大核，再用 `sched_setaffinity(0, …)` 把每个 worker 钉到对应核
+  （**不是 `pthread_setaffinity_np`**；对"绑当前线程"两者等价，代码用的是前者）。
+  频率读不到时退到 `/proc/cpuinfo` 的 `CPU part` 兜底；运行时用 `sched_getcpu()` 采样**实际落核**，
+  `omni_cli info` 会把"想绑的核"和"实际跑在哪个核"一起打印出来。
+- **零拷贝 mmap**：`.omniex` 里每个 tensor 都是 64 字节对齐、按 layer 连续排布，加载器用
+  `mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0)` 映射（**不是 `MAP_POPULATE`** ——
+  那会在冷启动时同步预取整份权重，手机上直接把首帧拖慢），随后按 tensor 做
+  `madvise(MADV_WILLNEED)` 让内核异步预读。所以没有"加载模型"这一步：进程起来就能读。
+- **KV Cache 分页 + 复用**：KV 按 **128 token/页**（`kPageTokens = 128`）分页、按需分配、带空闲页池；
+  多轮对话 `reset(keep)` 保留前缀页，只对新 token 做 prefill。
+
+  > **这里原来写的是"TTFT 只跟新增 token 数相关，不跟历史长度相关"，这句话是错的，已按实测改正。**
+  > `omni_cli session` 实测（真实 0.5B，8 线程，每次新增 32 token）：
+  >
+  > | 历史长度 | 冷 prefill | 增量 prefill | 每新 token |
+  > |---:|---:|---:|---:|
+  > | 64 | 2153 ms | 1081 ms | 33.8 ms |
+  > | 256 | 8656 ms | 1275 ms | 39.8 ms |
+  > | 512 | 19580 ms | 1529 ms | 47.8 ms |
+  > | 1024 | 48325 ms | 2146 ms | **67.1 ms** |
+  >
+  > 前缀复用确实生效（1024 历史时增量只要 2146 ms，冷跑要 48325 ms，**22×**），
+  > 但"每新 token 耗时恒定"不成立：全注意力本身就是 O(历史长度)，
+  > 1k 上下文时每个新 token 从 33.8 ms 涨到 67.1 ms（1.98×）。
+  > 想让它真的平，得改注意力（滑窗/分块），那是 v0.11 的活，不是现在已完成的能力。
+  > 复现命令：`omni_cli session MODEL 32 64,256,512,1024`
 
 > 实测表格见 [`docs/benchmark.md`](docs/benchmark.md)，数字只有在本机跑出来才写进去，不写 PPT 数。
 
@@ -126,8 +153,11 @@ omni_cli kernel-bench 896 4864 151936 5     # hidden ffn vocab 重复次数
 推理端和训练端看到的是同一组 `pack/dequant` 逻辑，所以：
 
 - 续训不需要“反量化 → 训练 → 再量化”的往返漂移；
-- 手机上的数值行为 = Colab 上的数值行为（同一套 Q4_0 点积内核，标量参考实现 + AVX2/NEON 实现，
+- 手机上的数值行为 ≈ Colab 上的数值行为（同一套 Q4_0 点积内核，标量参考实现 + AVX2/NEON 实现，
   加载时用确定性数据**运行时对拍**，对不上就永久退回标量并打日志）。
+  量级要说清楚：实测 C++ ↔ numpy 差 **5.1e-07（迷你）/ 9.5e-05（真实 0.5B）**，argmax 一致；
+  但 v0.10 为了拆 `vfmadd` 延迟链改了块内累加顺序，**跨微架构不再逐位相同**（差 ~1 ulp），
+  详见 [`docs/parity.md`](docs/parity.md) 第 4 条。
 
 #### 3. 卓越的训练效果 —— 自定义 Loss 调度器，让曲线接近直线
 
@@ -137,7 +167,7 @@ OmniEdge 的 `desktop_train` 里把这三点逐个按住：
 
 | 机制 | 作用 |
 |---|---|
-| Warmup + Cosine Decay（手写，不用 `get_linear_schedule`） | 消除前 200 步的爆炸与后期的抖动 |
+| Warmup + Cosine Decay（手写，不用 `get_linear_schedule`） | 消除前 `--warmup` 步（默认 **100**）的爆炸与后期抖动 |
 | 梯度裁剪（global norm，按 `max_norm` 逐参数缩放） | 掐掉 loss spike 的来源 |
 | **组合损失** `CE + λ₁·KL(EMA teacher) + λ₂·MSE(logits)` | 给学生网络一个“平滑的老师”，压制单个 batch 的噪声 |
 | EMA 权重 + EMA loss 上报 | 上报曲线本身不再抖，肉眼接近直线 |
@@ -147,10 +177,23 @@ OmniEdge 的 `desktop_train` 里把这三点逐个按住：
 
 ![真实训练曲线](docs/assets/selftest_loss.png)
 
-上面这张图不是画的示意图，是 `train_omni.py --selftest` 在 CPU 上跑 240 步真梯度下降的产物：
-**loss 4.9077 → 2.1892，EMA 单调占比 94.1%，尖峰 0 次，线性拟合 R² = 0.9641**。
-下面那条残差曲线是故意的 —— 它把"不完美"也画出来了：残差在 ±0.2 内呈抛物线，
-说明前段偏快、后段偏慢。想更直就加长 warmup、调小 `min_lr_ratio`，判据会告诉你有没有变好。
+上面这张图不是示意图，是 `train_omni.py --selftest` 在 CPU 上跑 240 步真梯度下降的产物。
+**每次跑的数字都会略有不同**（随机初始化 + 15% 噪声标签），所以这里给出的是
+`runs/selftest/report.json` 里的一次真实记录（该文件由 `--selftest` **自动写出**，可核对）：
+
+| 组 | 终点 loss | 相对抖动 | EMA 单调占比 | 尖峰 | 线性拟合 R² |
+|---|---:|---:|---:|---:|---:|
+| A 裸 CE（固定 lr，不裁剪） | 0.118 | 1.07e-02 | 94.1% | 0 | 0.9267 |
+| B + warmup/cosine + 裁剪 | 0.604 | 8.21e-03 | 89.1% | 0 | 0.9394 |
+| C + KL(EMA teacher) + MSE | 0.837 | **7.03e-03** | 89.5% | 0 | **0.9505** |
+
+看这张表要抓两点，否则会被"A 的终点 loss 最低"带跑：
+1. **A 的终点 loss 低不代表更好** —— 它是固定 lr 一路冲下去，过拟合了 15% 的噪声标签；
+   B/C 有 schedule 收敛更稳，所以才用"抖动 + R²"而不是"终点 loss"当判据。
+2. **单调占比 A 最高（94.1%）也不是结论**：这只是"每一步几乎都在降"的比例，
+   与"曲线直不直"是两件事，所以 `assert_smoothness` 要四个指标一起看。
+下面那条残差曲线是故意的 —— 它把"不完美"也画出来了。想更直就加长 warmup、调小 `min_lr_ratio`，
+判据会告诉你有没有变好。
 
 ---
 
@@ -205,7 +248,9 @@ python converter/convert.py \
   --backend auto            # auto | llama.cpp | mnn | reference
 ```
 
-产物：一个 `.omniex`（≈ 380 MB，0.5B @ Q4_0 + fp32 embedding 例外策略）+ 一个 `.omniex.json` 元数据。
+产物：一个 `.omniex`（**Qwen2.5-0.5B 实测 350,982,976 字节 = 351.0 MB**：
+FFN/attn 走 Q4_0，`embed`/`lm_head` 走 **Q8_0**，norm 走 fp32；290 张量）
++ 一个 `.omniex.json` 元数据。
 自检：
 
 ```bash
@@ -216,6 +261,8 @@ python converter/verify_omniex.py ./models/qwen2.5-0.5b-int4.omniex
 
 ```bash
 cd android_app
+# 仓库里**没有** gradle wrapper（不塞二进制），第一次先本地生成：
+gradle wrapper --gradle-version 8.7
 ./gradlew :app:assembleDebug
 # 把 models/qwen2.5-0.5b-int4.omniex push 到 /sdcard/Android/data/com.omniedge.demo/files/
 adb push ../models/qwen2.5-0.5b-int4.omniex /sdcard/Android/data/com.omniedge.demo/files/
@@ -225,10 +272,14 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 打开 App → 输入 prompt → 点 **RUN**。日志里会打出：
 
 ```
-[Omni] threads=6 big_cores=[4,5,6,7] mmap=on kv_pages=64
-[Omni] prefill 38 tok in 412 ms  (TTFT 0.41 s)
-[Omni] decode 3.9 tok/s
+I/Omni: loaded: threads=4 big_cores=5 mmap=334 MB rss=345612 KB cpus=[7,4,5,6]
+I/Omni: prefill 38 tok in 412 ms
+I/Omni: decode 12.1 tok/s
 ```
+
+> 上面是**示例格式**（数值取自真机报告的量级），实际每台机器不同。
+> 字段含义：`big_cores` = 聚类出的大核个数，`rss` = 加载后进程 VmRSS（应≈文件大小，
+> 接近 2× 说明权重被 copy 了），`cpus` = 每个 worker 用 `sched_getcpu()` 采样到的**实际**落核。
 
 > 真机部署的完整步骤（含排查表）见 [`docs/android.md`](docs/android.md)。
 
@@ -268,15 +319,15 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | 坏文件拒绝 | magic / version / meta_len / nbytes / data_offset / 截断 6 种篡改全部被拒 |
 | 分页 KV vs 稠密参考 | 700 步写读一致，页数 = ⌈700/128⌉，前缀回收正确 |
 | Warmup+Cosine | 峰值 2.00e-04，末端 1.00e-05（5%），warmup 段严格单调升 |
-| 真实训练（torch, CPU） | 240 步 loss 4.9077→2.1892，单调 94.1%，尖峰 0，R² 0.9641 |
-| C++ 单元测试（zig 交叉编译） | **11/11 通过**（量化/点积/线程池/KV 分页/Arena 对齐） |
+| 真实训练（torch, CPU） | 240 步，产物落盘在 `runs/selftest/report.json`：A/B/C 三组的终点 loss、抖动、单调占比、尖峰、R² 全在里面（见 §3 那张表） |
+| C++ 单元测试（zig 交叉编译） | `test_ops` **19/19**、`test_hybrid` **29/29**（量化/点积/线程池/KV 分页/Arena/零拷贝与上传两条路径/标定/回退/对齐算术） |
 | C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
 | **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
 | 真实模型桌面速度（x86 AVX2，8 线程） | decode **14.4~15.0 tok/s**（3 次中位数）、prefill **32.5 ms/token**；同机标量（单线程）基线 3.63 tok/s / 165 ms/token → **4.1× / 5.1×**。
   线程扩展实测：4 线程 13.3~13.7 → 8 线程 **14.4~15.0 tok/s（+12%）**，所以桌面端默认用满 |
 | CPU+Vulkan 混合（mock，自动标定） | decode **12.6 tok/s**（与纯 CPU 持平 → 调度零损耗）；GPU 真实数字待真机 |
-| 训练平滑度消融（240 步，15% 噪声） | 抖动 1.08e-02 → 8.65e-03 → **7.34e-03**；R² 0.9340 → 0.9365 → **0.9491** |
-| **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **3866 ms**（拓扑修复后，多线程从"完全失效"变为有效）；详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |
+| 训练平滑度消融（240 步，15% 噪声） | 抖动 1.07e-02 → 8.21e-03 → **7.03e-03**；R² 0.9267 → 0.9394 → **0.9505**（取自 `runs/selftest/report.json`，每次跑有小幅波动） |
+| **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **4733 ms**（拓扑修复后，多线程从"完全失效"变为有效；**3866 ms 是 4 线程的中位数，别混用**）。补上 NEON 后同一台机 decode 中位数 **12.12 tok/s**（峰值 15.87）。详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |
 
 | 图 | 内容 |
 |---|---|
@@ -304,7 +355,7 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 ## Roadmap
 
 - ~~**v0.1**：链路打通，Qwen2.5-0.5B 全流程可跑，Android 出 token。~~ ✅
-- ~~**v0.2**：KV Cache 分页 + 前缀复用~~ ✅ ／ ~~**v0.3**：NEON 内核~~ ✅ ／ ~~**v0.4**：融合多 token prefill~~ ✅
+- ~~**v0.2**：KV Cache 分页 + 前缀复用~~ ✅ ／ ~~**v0.3**：融合多 token prefill~~ ✅ ／ ~~**v0.7**：NEON 内核~~ ✅（注意：NEON 是 v0.7 补的，不是 v0.3 —— 原 Roadmap 的版本归属写错了）
 - ~~**v0.9**：CPU + Vulkan 混合调度、自动标定、失败一次回退~~ ✅
 - **v0.10（当前，dev 阶段）**：内核可裁决（`kernel-bench`）+ 整数点积 + 文档纠偏。
   正式版条件按 `docs/release-policy.md`：10 个 dev + CI 全绿。
@@ -320,7 +371,8 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 ## 为什么值得你 star
 
 因为这个仓库里**没有一行“演示用”的假代码**：
-JNI 里写的是真的 `pthread_setaffinity_np`，KV Cache 里写的是真的分页表，训练循环里写的是真的梯度裁剪和 EMA。
+JNI 里写的是真的 `sched_setaffinity`，KV Cache 里写的是真的分页表（128 token/页 + 空闲页池），
+训练循环里写的是真的梯度裁剪和 EMA；文档里每个数字都能对上一条命令，对不上的地方明写"未验证"。
 它今天还很粗糙，但每一个 TODO 都标了“为什么”和“怎么验”。
 
 ## License

@@ -10,6 +10,8 @@
 // 与 Kotlin 的对应关系见 OmniEngine.kt 末尾的 external 声明。
 // -----------------------------------------------------------------------------
 #include <android/log.h>
+
+#include "omni/omni_proc.h"
 #include <jni.h>
 
 #include <algorithm>
@@ -136,11 +138,22 @@ Java_com_omniedge_demo_OmniEngine_nativeLoad(JNIEnv* env, jobject /*thiz*/,
     s->logits.resize(static_cast<size_t>(s->vocab));
     s->eos_id = parse_eos_from_meta(s->runner.file().meta_json(),
                                     static_cast<size_t>(s->runner.file().meta_size()));
+    // 这一行以前把 pool().size()（线程数）打印在 kv_pages_peak_alloc 标签后面，
+    // 日志和 README 引用的格式也对不上。现在逐项打真数据：
+    //   rss=  加载后进程 VmRSS（验证 mmap 没有 copy 成 2 倍）
+    //   cpus= 每个 worker 实际落核（sched_getcpu 采样，-1=取不到）
+    const omni::RunStats& ls = s->runner.stats();
+    std::string cpu_list;
+    for (int c : s->runner.sampled_cpus()) {
+        if (!cpu_list.empty()) cpu_list += ",";
+        cpu_list += (c < 0 ? std::string("?") : std::to_string(c));
+    }
     __android_log_print(ANDROID_LOG_INFO, "Omni",
-                        "loaded: threads=%d big_cores=%zu mmap=%zu MB kv_pages_peak_alloc=%d",
+                        "loaded: threads=%d big_cores=%zu mmap=%zu MB rss=%llu KB cpus=[%s]",
                         s->runner.n_threads(), s->runner.pool().topology().big_cores.size(),
                         s->runner.file().file_size() / (1024 * 1024),
-                        s->runner.pool().size());
+                        (unsigned long long)(ls.rss_after_kb ? ls.rss_after_kb : omni::proc_rss_kb()),
+                        cpu_list.c_str());
     return reinterpret_cast<jlong>(s);
 }
 

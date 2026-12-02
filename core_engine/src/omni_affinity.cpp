@@ -66,6 +66,43 @@ std::vector<int> select_performance_cores(const std::vector<int>& freqs_khz) {
     return out;
 }
 
+// 用 /proc/cpuinfo 的 "CPU part" 号识别 ARM 大核（读不到频率时的兜底）。
+// 返回空 = 这项兜底不可用（非 ARM 或格式不认识），调用方自行退化。
+std::vector<int> select_big_by_cpu_part() {
+#if defined(__linux__) || defined(__ANDROID__)
+    static const char* kBig[] = {"0xd0c", "0xd40", "0xd44", "0xd46", "0xd47", "0xd48", "0xd4d",
+                                 "0xd49", "0xd4e"};
+    std::ifstream f("/proc/cpuinfo");
+    if (!f) return {};
+    std::vector<int> out;
+    int cpu = -1;
+    bool big = false;
+    std::string line;
+    auto flush = [&]() {
+        if (cpu >= 0 && big) out.push_back(cpu);
+        cpu = -1;
+        big = false;
+    };
+    while (std::getline(f, line)) {
+        if (line.compare(0, 9, "processor") == 0) {
+            flush();
+            const size_t colon = line.find(':');
+            if (colon != std::string::npos) cpu = std::atoi(line.c_str() + colon + 1);
+        } else if (line.compare(0, 8, "CPU part") == 0) {
+            for (const char* k : kBig) {
+                if (line.find(k) != std::string::npos) { big = true; break; }
+            }
+        } else if (line.empty()) {
+            flush();
+        }
+    }
+    flush();
+    return out;
+#else
+    return {};
+#endif
+}
+
 CoreTopology detect_topology() {
     CoreTopology topo;
 #if defined(__linux__) || defined(__ANDROID__)
@@ -80,11 +117,19 @@ CoreTopology detect_topology() {
         int khz = 0;
         if (f >> khz && khz > 0) freqs[static_cast<size_t>(i)] = khz;
     }
-    const std::vector<int> tier = select_performance_cores(freqs);
+    std::vector<int> tier = select_performance_cores(freqs);
     if (tier.empty()) {
-        // 读不到频率（部分内核屏蔽 cpufreq）：退化为"全部核参与"，由线程池自己限流
-        for (int i = 0; i < topo.n_cores; ++i) topo.big_cores.push_back(i);
-        return topo;
+        // 读不到频率（部分厂商内核屏蔽 /sys/.../cpufreq）时，先试一次
+        // /proc/cpuinfo 的 "CPU part" 兜底；再不行才退化成"全部核参与"。
+        //
+        // 说明：这段兜底以前只写在 android_app/.../cpu_affinity.cpp 里，
+        // 而且**定义了从不调用**（死代码），文档却写"已实现"。现在落到真正决定
+        // 绑定的地方（core_engine），JNI 那份只负责展示。
+        tier = select_big_by_cpu_part();
+        if (tier.empty()) {
+            for (int i = 0; i < topo.n_cores; ++i) topo.big_cores.push_back(i);
+            return topo;
+        }
     }
     for (int cpu : tier) topo.max_freq_khz = std::max(topo.max_freq_khz, freqs[static_cast<size_t>(cpu)]);
 

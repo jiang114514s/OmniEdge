@@ -102,6 +102,77 @@ int main() {
         check(maxdiff < 1e-3, "混合结果与纯 CPU 一致");
         check(hy.stats().gpu_calls >= 1, "确实走了 GPU 段");
         check(hy.stats().cpu_rows > 0, "CPU 段也参与了");
+        // 自动标定：docs/vulkan.md §3 说"第一次调用时各跑一小段并计时"，以前没有任何断言。
+        check(hy.calibrated(), "第一次 gemv 触发自动标定");
+        check(hy.gpu_share() > 0.05 && hy.gpu_share() <= 0.95,
+              "标定出的 gpu_share 落在 [0.05, 0.95]");
+    }
+
+    // ---- 2.4 host 指针对齐的算术（本机没有 Vulkan，但这段算错会静默出错数值）
+    {
+        std::vector<uint8_t> raw(4096 * 3 + 64, 0);
+        // 构造一个 64 字节对齐但 4096 不对齐的指针
+        const void* base = raw.data() + 64;
+        const omni::HostImport hi = omni::align_host_import(base, 1000, 4096);
+        const uintptr_t want = (reinterpret_cast<uintptr_t>(base) + 4095) / 4096 * 4096;
+        check(hi.ok && hi.aligned_ptr == want, "align_host_import：向上取整到 min_host_align");
+        check(hi.shift > 0 && hi.shift < 4096, "align_host_import：shift 落在 (0, align)");
+        check(hi.aligned_bytes == 1000 + hi.shift, "align_host_import：导入字节数 = 原长度 + shift");
+        const omni::HostImport h2 = omni::align_host_import(
+            reinterpret_cast<const void*>(want), 512, 4096);
+        check(h2.ok && h2.shift == 0 && h2.aligned_bytes == 512, "align_host_import：已对齐时 shift=0");
+        check(!omni::align_host_import(nullptr, 8, 4096).ok, "align_host_import：空指针返回失败");
+    }
+
+    // ---- 2.5 两条真实存在的权重路径必须都验证（这条以前只写了文档，没有测试）
+    //
+    // docs/vulkan.md §7.3 承诺"三条路的结果必须一致"：
+    //   (a) VK_EXT_external_memory_host 零拷贝导入
+    //   (b) 无该扩展 -> device-local + staging 一次上传
+    //   (c) 纯 CPU
+    // 之前只有 (a) 和 (c) 被断言过，(b) 是照着代码"推断"出来的 —— 现在用 mock 的
+    // 非零拷贝模式把它也跑起来，并且断言"该上传时才上传、且只上传一次"。
+    {
+        const size_t bytes = w.size() * sizeof(omni::block_q4_0);
+
+        // (a) 零拷贝：一个字节都不该上传
+        omni::ThreadPool pool(4, false);
+        auto zc = omni::make_mock_backend(true);
+        std::string err;
+        zc->init(&err);
+        check(zc->info().zero_copy_capable, "零拷贝模式：info 报告支持导入");
+        omni::HybridExecutor hy_a(&pool, zc.get(), 0.75);
+        int h_a = -1;
+        check(hy_a.bind(w.data(), bytes, &h_a, &err) && h_a >= 0,
+              "bind() 返回可用的 handle（出参没被按值吞掉）");
+        std::vector<float> y_a(rows);
+        hy_a.gemv(h_a, w.data(), omni::DType::Q4_0, x.data(), y_a.data(), rows, cols);
+        double dmax_a = 0.0;
+        for (int64_t r = 0; r < rows; ++r) {
+            dmax_a = std::fmax(dmax_a, std::fabs(double(y_a[r]) - double(y_ref[r])));
+        }
+        check(zc->weights_uploaded_bytes() == 0, "零拷贝路径：上传字节数 == 0");
+        check(dmax_a < 1e-3, "零拷贝路径结果 == 纯 CPU");
+
+        // (b) 无 host import：必须上传，且只上传一次（等于权重字节数）
+        auto staged = omni::make_mock_backend(false);
+        staged->init(&err);
+        check(!staged->info().zero_copy_capable, "上传模式：info 报告不支持零拷贝");
+        omni::HybridExecutor hy_b(&pool, staged.get(), 0.75);
+        int h_b = -1;
+        check(hy_b.bind(w.data(), bytes, &h_b, &err) && h_b >= 0, "上传模式：bind 成功");
+        std::vector<float> y_b(rows);
+        hy_b.gemv(h_b, w.data(), omni::DType::Q4_0, x.data(), y_b.data(), rows, cols);
+        double dmax_b = 0.0;
+        for (int64_t r = 0; r < rows; ++r) {
+            dmax_b = std::fmax(dmax_b, std::fabs(double(y_b[r]) - double(y_ref[r])));
+        }
+        std::printf("     上传模式：uploaded=%llu bytes (权重 %llu)，max|diff|=%.3e\n",
+                    (unsigned long long)staged->weights_uploaded_bytes(),
+                    (unsigned long long)bytes, dmax_b);
+        check(staged->weights_uploaded_bytes() == bytes,
+              "上传路径：上传字节数 == 权重字节数（且仅一次）");
+        check(dmax_b < 1e-3, "上传路径结果 == 纯 CPU（读的是副本，不是原指针）");
     }
 
     // ---- 3. GPU 失败 -> 自动回退，结果仍正确

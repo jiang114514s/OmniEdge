@@ -22,18 +22,28 @@ python scripts/release.py prune      # 删除 CI 失败的开发版（GitHub + G
 python scripts/release.py status     # 看当前计数
 ```
 
-`dev` 之前必须过：
+`dev` 之前必须过（`release.py local_tests()` 逐条执行，任一条失败即拒绝发版）：
 1. `scripts/publish_release.py` 的 preflight（CMake/CI 引用的文件都存在）；
-2. `python tests/run_all.py` 12/12；
-3. 本地 C++ 单测（`test_ops` / `test_hybrid`）+ `test_prefill_parity`。
+2. **C++ 闸门**：找到 `build/test_ops` 与 `build/test_hybrid` 就执行，必须退出码 0；
+   一个二进制都没找到会打印 `[warn] 这条闸门等于没生效` 并继续（不伪装通过）；
+3. `python tests/run_all.py` 12/12。
 
-`official` 之前必须过：最近 10 个 dev 里**没有** CI 失败记录，且最新 commit 的 5 个 CI job 全绿。
+`official` 之前必须过（`release.py cmd_official()`）：
+1. 本轮 **10 个 dev 全部到齐**；
+2. 最新 commit 的 CI 是 `success`；
+3. 本轮**每个 dev** 的 CI 也都是 `success`（不是只看最新那一次）。
+
+> 这三条以前有两处是空的：C++ 闸门从来没跑过（只跑 preflight + Python），
+> `official` 只查最新一次 CI、不查 10 个 dev。v0.11 补齐，
+> 发版时会打印 `CI 检查：最新 commit + 本轮 N 个 dev 全部 success`。
 
 ## 3. 删除规则
 
-只要满足一条就删（`prune` 自动执行）：
-- 该 dev 版本的 CI run 结论是 `failure`；
-- 该 dev 版本依赖的 commit 已被后续 dev 取代（保留最近 3 个，更早的删 tag，release 说明进 CHANGELOG）。
+只要满足一条就删：
+- 该 dev 版本的 CI run 结论是 `failure` —— 用 `python scripts/release.py prune`；
+- 该 dev 版本依赖的 commit 已被后续 dev 取代（**保留最近 3 个**，更早的删 release + tag）
+  —— `release.py official` 发完正式版后**自动执行** `trim_dev_releases()`。
+  以前这条只写在文档里、没有实现（`prune` 只处理失败的那些，从不按数量裁剪）。
 
 正式版**永不删除**。
 
@@ -41,9 +51,10 @@ python scripts/release.py status     # 看当前计数
 
 | 项 | 值 |
 |---|---|
-| 最近正式版 | `v0.9.1` 之前的 `v0.9.0`（v0.9.1 按新规则视为修复版） |
-| 下一个目标正式版 | `v0.10.0` |
-| 已累计 dev | 0（本策略从 `v0.10.0-dev.1` 开始计数） |
+| 最近正式版 | **`v0.10.0`**（2026-12-02 发布） |
+| 下一个目标正式版 | `v0.11.0` |
+| 已累计 dev | 本轮已从 0 走到 10（`v0.10.0-dev.1` … `dev.10`）→ 触发 `v0.10.0`；`v0.11.0` 从 `dev.1` 重新计数 |
+| 完成后保留 | 正式版 + 最近 3 个 dev（`trim_dev_releases`，v0.11 起生效） |
 
 ## 5. 为什么这么定
 

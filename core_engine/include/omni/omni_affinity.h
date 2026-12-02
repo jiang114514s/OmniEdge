@@ -18,8 +18,12 @@ struct CoreTopology {
 };
 
 // 读取 /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq 判定大小核；
-// 读不到（部分 Windows/容器环境）时退化为"全部核参与"。
+// 读不到频率时依次退化：① /proc/cpuinfo 的 "CPU part" 兜底 → ② 全部核参与。
 CoreTopology detect_topology();
+
+// 兜底：按 /proc/cpuinfo 的 "CPU part" 号（Cortex-A7xx / X 系列 / Neoverse）挑大核。
+// 返回空表示这项不可用（非 ARM、或 cpuinfo 格式不认识）。
+std::vector<int> select_big_by_cpu_part();
 
 // 纯函数：给每个 CPU 的 max_freq(kHz)（0 表示未知），返回"性能核"下标（按频率降序）。
 // 单独拎出来是为了能在没有真机的情况下单测 —— 真机上踩过的坑（3.187 vs 2.803 GHz

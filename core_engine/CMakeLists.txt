@@ -22,6 +22,7 @@ add_library(omni_engine STATIC
   src/omni_graph.cpp
   src/omni_accel.cpp
   src/omni_hybrid.cpp
+  src/omni_proc.cpp
 )
 
 # Vulkan：找到就用真后端，找不到就不定义 OMNI_HAVE_VULKAN，

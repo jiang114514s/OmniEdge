@@ -18,17 +18,10 @@
 
 namespace {
 
-// ARM 核心 part 号（读 /proc/cpuinfo 的 "CPU part" 行）
-bool is_big_arm_part(const std::string& part) {
-    // 0xd0c = Neoverse-N1, 0xd40 = Neoverse-V1, 0xd44 = Cortex-X1,
-    // 0xd46/0xd47/0xd48 = Cortex-A510/A710/X2/X3, 0xd4d = Cortex-A715
-    static const char* kBig[] = {"0xd0c", "0xd40", "0xd44", "0xd46", "0xd47", "0xd48", "0xd4d"};
-    for (const char* k : kBig) {
-        if (part.find(k) != std::string::npos) return true;
-    }
-    return false;
-}
-
+// 说明：这里原来有一份 is_big_arm_part()，但**从没被调用过**（死代码），
+// 而文档却写着"按 CPU part 兜底已实现"。现在兜底逻辑落到真正做决策的地方
+// （core_engine/src/omni_affinity.cpp: select_big_by_cpu_part），
+// JNI 只负责把拓扑展示给 UI，不再重复一份实现。
 std::string read_file(const char* path) {
     std::ifstream f(path);
     std::stringstream ss;
@@ -48,5 +41,12 @@ Java_com_omniedge_demo_OmniEngine_nativeTopology(JNIEnv* env, jobject /*thiz*/) 
         os << (i ? "," : "") << topo.big_cores[i];
     }
     os << "] threads=" << omni::recommend_threads(topo);
+    // 频率读不到时，展示真正生效的 cpuinfo 兜底结果（空 = 兜底也不可用）
+    if (topo.max_freq_khz == 0) {
+        const std::vector<int> by_part = omni::select_big_by_cpu_part();
+        os << " max_freq=unknown fallback_part=[";
+        for (size_t i = 0; i < by_part.size(); ++i) os << (i ? "," : "") << by_part[i];
+        os << "]";
+    }
     return env->NewStringUTF(os.str().c_str());
 }

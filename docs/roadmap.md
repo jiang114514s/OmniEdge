@@ -1,13 +1,19 @@
 # Roadmap
 
-## v0.1 — 链路打通（当前）
+> **状态说明（2026-12-02）**：当前发到 `v0.10.0`（正式版）+ `v0.11.0-dev.1`。
+> 下面按版本号排的是**当初的计划**，勾选状态已按实际代码核对过一遍；
+> 别忘了还有这些已完成的"计划外"工作：NEON 内核（v0.7）、融合多 token prefill（v0.3 实为 v0.8）、
+> CPU+Vulkan 混合调度（v0.9）、整数点积与 `kernel-bench`（v0.10）。
+> 每一项的真实状态以 `CHANGELOG.md` 为准，本文件只是路线图。
+
+## v0.1 — 链路打通（已完成）
 
 - [x] `.omniex` v1 格式与规范文档
 - [x] HF → INT4 转换（reference 后端零依赖；llama.cpp 后端走 GGUF 往返）
 - [x] core_engine：Q4_0 算子、分页 KV Cache、大核线程池、mmap 加载器、Qwen2 解码器
 - [x] Android：JNI + Kotlin BPE tokenizer + 极简 UI
 - [x] desktop_train：手写循环 + 自定义 Loss + 平滑度判据 + Colab notebook
-- [ ] 真机 benchmark 数字（需要你跑 `docs/benchmark.md` 的表）
+- [x] 真机 benchmark 数字（OnePlus PKG110 / SM8550，见 `docs/benchmark.md` §3、§3.2b）
 
 ## v0.2 — 精度与通用性
 

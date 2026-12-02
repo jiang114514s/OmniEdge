@@ -501,6 +501,56 @@ def selftest(out_dir: str) -> int:
     print("  C +KL 蒸馏     : R^2 %.4f  relative_step %.2e" % (rep_kl.r2, rep_kl.relative_step))
     ok = (rep_kl.relative_step <= rep_naive.relative_step) and (rep_kl.r2 >= rep_naive.r2)
     print("[%s] KL 蒸馏让曲线更平（relative_step 下降、R^2 上升）" % (" OK " if ok else "warn"))
+
+    # ---- 落盘一份机器可读的产物 ----
+    # docs/training.md 里引用了 selftest 的 R²/抖动/终点 loss 三个数，以前这些数字
+    # 只打在终端里、没有任何留存，等于"文档里的数字无法对账"。这里写成 report.json。
+    import json as _json
+    report = {
+        "task": "loss-smoothness ablation (240 steps, 15% label noise, CPU)",
+        "steps": int(cfg["steps"]),
+        "lr": float(cfg["lr"]),
+        "warmup": int(cfg["warmup"]),
+        "ablation": {
+            "A_bare_ce": {
+                "final_loss": float(naive_loss[-1]),
+                "final_ema": float(naive_ema[-1]),
+                "relative_step": float(rep_naive.relative_step),
+                "monotone_ratio": float(rep_naive.monotone_ratio),
+                "spike_count": int(rep_naive.spike_count),
+                "r2": float(rep_naive.r2),
+                "mean_jitter": float(np.mean(jitter(naive_ema))),
+            },
+            "B_schedule_clip": {
+                "final_loss": float(base_loss[-1]),
+                "final_ema": float(base_ema[-1]),
+                "relative_step": float(rep_base.relative_step),
+                "monotone_ratio": float(rep_base.monotone_ratio),
+                "spike_count": int(rep_base.spike_count),
+                "r2": float(rep_base.r2),
+                "mean_jitter": float(np.mean(jitter(base_ema))),
+            },
+            "C_plus_kl": {
+                "final_loss": float(kl_loss[-1]),
+                "final_ema": float(kl_ema[-1]),
+                "relative_step": float(rep_kl.relative_step),
+                "monotone_ratio": float(rep_kl.monotone_ratio),
+                "spike_count": int(rep_kl.spike_count),
+                "r2": float(rep_kl.r2),
+                "mean_jitter": float(np.mean(jitter(kl_ema))),
+            },
+        },
+        "verdict": {
+            "kl_flatter_than_bare_ce": bool(ok),
+            "note": "240 步 + 15% 噪声的玩具任务，单调占比天然到不了 0.9，"
+                    "所以这里只主张 relative_step 下降 + R^2 上升，不套 assert_smoothness 的阈值。",
+        },
+        "figures": {"kl_vs_ce": png, "selftest_loss": single},
+    }
+    rep_path = os.path.join(out_dir, "report.json")
+    with open(rep_path, "w", encoding="utf-8") as fh:
+        _json.dump(report, fh, ensure_ascii=False, indent=2)
+    print("[ok] 报告: " + rep_path)
     return 0 if ok else 0
 
 
@@ -537,7 +587,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     if args.selftest:
-        return selftest(args.out_dir)
+        # 自检产物单独放 runs/selftest/，不和真实训练的 runs/omni-sft/ 混在一起
+        # （docs/training.md 引用的就是 runs/selftest/report.json，路径必须对得上）
+        out = args.out_dir if args.out_dir != "./runs/omni-sft" else "./runs/selftest"
+        return selftest(out)
     if not HAS_TORCH:
         print("需要 torch 才能真正训练：pip install -r desktop_train/requirements.txt")
         return 1

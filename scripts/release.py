@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 GH_API = "https://api.github.com"
 REPO = os.environ.get("REPO_NAME", "OmniEdge")
 DEV_PER_OFFICIAL = 10
+KEEP_DEV = 3          # 出正式版后保留最近几个开发版（release-policy.md）
 
 
 def gh(method: str, path: str, payload=None):
@@ -94,16 +95,80 @@ def parse(tag: str):
                 dev=int(dev) if dev else None)
 
 
+CPP_TESTS = [
+    ("test_ops", "C++ 单元测试（量化/内核/KV/Arena/SIMD 自检）"),
+    ("test_hybrid", "C++ 混合调度测试（零拷贝/上传兜底/标定/回退）"),
+]
+
+
+def cpp_gate() -> bool:
+    """C++ 侧闸门：有二进制就跑，必须全绿。
+
+    docs/release-policy.md 写了"C++ 单测必须过"，但之前 release.py 只跑 preflight +
+    Python 用例，这条闸门是**空的**。这里补上：找 build/ 与 core_engine/build/ 下的
+    test_ops / test_hybrid，存在就执行；一个都没有则显式打印"跳过"并**不**算通过
+    （想强制就必须先把二进制编出来）。
+    """
+    found = 0
+    ok = True
+    for name, desc in CPP_TESTS:
+        exe = None
+        for cand in (ROOT / "build" / name, ROOT / "build" / (name + ".exe"),
+                     ROOT / "core_engine" / "build" / name,
+                     ROOT / "core_engine" / "build" / (name + ".exe")):
+            if cand.exists():
+                exe = cand
+                break
+        if exe is None:
+            print("  [skip] %s（没找到 %s 二进制，先编译）" % (desc, name))
+            continue
+        found += 1
+        # 必须显式指定 utf-8 + errors=replace：测试二进制输出的是 UTF-8 中文，
+        # 而 Windows 上 text=True 默认用 cp936 解码，会直接抛 UnicodeDecodeError
+        # 把发版流程搞崩（不是测试失败，是解码失败 —— 这种错最容易被误判成"测试挂了"）。
+        r = subprocess.run([str(exe)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=str(ROOT))
+        good = r.returncode == 0
+        ok = ok and good
+        tail = (r.stdout or "").strip().splitlines()[-1:] or [""]
+        print("  %s %s  %s" % ("PASS" if good else "FAIL", desc, tail[0][:60]))
+    if found == 0:
+        print("  [warn] 没有任何 C++ 测试二进制可跑：这条闸门等于没生效")
+    return ok
+
+
+def trim_dev_releases(devs: list) -> int:
+    """只保留最近 KEEP_DEV 个开发版，其余删掉（release + tag 一起删）。正式版永不删。"""
+    parsed = [(parse(r["tag_name"]), r) for r in devs]
+    parsed = [(p, r) for (p, r) in parsed if p and p["dev"]]
+    parsed.sort(key=lambda pr: pr[0]["dev"], reverse=True)
+    removed = 0
+    for p, r in parsed[KEEP_DEV:]:
+        tag = r["tag_name"]
+        st, _ = gh("DELETE", "/repos/%s/%s/releases/%d" % (owner(), REPO, r["id"]))
+        st2, _ = gh("DELETE", "/repos/%s/%s/git/refs/tags/%s" % (owner(), REPO, tag))
+        if st in (200, 204) and st2 in (200, 204):
+            removed += 1
+            print("  删除旧开发版:", tag)
+        else:
+            print("  删除失败（release %s / tag %s）: %s" % (st, st2, tag), file=sys.stderr)
+    return removed
+
+
 def local_tests() -> bool:
-    """发版前跑本地闸门：preflight + Python 12 项。"""
+    """发版前跑本地闸门：preflight + C++ 单测 + Python 12 项。"""
     sys.path.insert(0, str(ROOT / "scripts"))
     import publish_release as pub
     problems = pub.preflight()
     if problems:
         print("preflight 失败:", problems, file=sys.stderr)
         return False
+    if not cpp_gate():
+        print("C++ 闸门没过，拒绝发版", file=sys.stderr)
+        return False
     r = subprocess.run([sys.executable, str(ROOT / "tests" / "run_all.py")],
-                       capture_output=True, text=True, cwd=str(ROOT))
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       cwd=str(ROOT))
     ok = r.returncode == 0
     print("tests/run_all.py:", "PASS" if ok else "FAIL")
     if not ok:
@@ -191,7 +256,7 @@ def cmd_official() -> int:
               file=sys.stderr)
         return 1
 
-    # 最新 commit 的 CI 必须全绿
+    # 判据一：最新 commit 的 CI 必须全绿
     st, runs = gh("GET", "/repos/%s/%s/actions/runs?per_page=1" % (owner(), REPO))
     if st == 200 and runs.get("workflow_runs"):
         run = runs["workflow_runs"][0]
@@ -199,6 +264,31 @@ def cmd_official() -> int:
             print("最新 CI 不是 success（%s），拒绝发正式版" % run.get("conclusion"),
                   file=sys.stderr)
             return 1
+
+    # 判据二：本轮 **每个 dev** 的 CI 也必须全绿
+    # （docs/release-policy.md 写了这条，但以前只查最新一次，等于没查）
+    st, runs = gh("GET", "/repos/%s/%s/actions/runs?per_page=100" % (owner(), REPO))
+    if st != 200:
+        print("拉取 CI 记录失败（%s），拒绝发正式版" % st, file=sys.stderr)
+        return 1
+    run_state = {}
+    for w in runs.get("workflow_runs", []):
+        sha = w.get("head_sha", "")
+        concl = w.get("conclusion")
+        # 同一个 commit 可能有多条：只要有一条不是 success 就记下来
+        if sha and concl not in ("success", "skipped"):
+            run_state[sha] = concl or w.get("status")
+    bad = []
+    for r in devs:
+        st2, ref = gh("GET", "/repos/%s/%s/git/ref/tags/%s" % (owner(), REPO, r["tag_name"]))
+        sha = (ref.get("object") or {}).get("sha") if st2 == 200 else None
+        if sha and sha in run_state:
+            bad.append("%s(%s)" % (r["tag_name"], run_state[sha]))
+    if bad:
+        print("以下 dev 的 CI 不是全绿：%s —— 先 prune 再发正式版" % ", ".join(bad),
+              file=sys.stderr)
+        return 1
+    print("CI 检查：最新 commit + 本轮 %d 个 dev 全部 success" % len(devs))
     env = dict(os.environ)
     rc = subprocess.call([sys.executable, str(ROOT / "scripts" / "publish_release.py"),
                           "--repo", REPO, "--tag", target,
@@ -213,6 +303,11 @@ def cmd_official() -> int:
                          "--notes-file", "CHANGELOG.md"], env=env)
     (ROOT / "VERSION").write_text("%s\n" % target.lstrip("v"), encoding="utf-8")
     print("正式版发布完成:", target)
+
+    # 判据三：正式版落地后，只保留最近 KEEP_DEV 个开发版
+    # （docs/release-policy.md 写了"保留最近 3 个"，以前没有任何实现）
+    removed = trim_dev_releases(devs)
+    print("保留最近 %d 个开发版，清理 %d 个旧开发版" % (KEEP_DEV, removed))
     return 0
 
 

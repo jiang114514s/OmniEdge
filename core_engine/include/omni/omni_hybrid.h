@@ -34,8 +34,13 @@ public:
     // accel 可以为 nullptr（纯 CPU）。gpu_share ∈ [0,1] 表示按行数分给 GPU 的比例。
     HybridExecutor(ThreadPool* pool, AccelBackend* accel, double gpu_share = 0.75);
 
-    // 尝试把权重交给 GPU 零拷贝导入；失败返回 false（之后该权重永久走 CPU）。
-    bool bind(int key, const void* host_ptr, size_t bytes, std::string* err);
+    // 尝试把权重交给 GPU（零拷贝导入，设备不支持时后端自动走一次性上传）。
+    // 成功时 *handle 是后续 gemv() 要用的 key；失败返回 false（该权重永久走 CPU）。
+    //
+    // 注意签名：handle 是**出参**。早先写成 bool bind(int key, ...) 并在内部
+    // import_weights(host_ptr, bytes, &key, ...) 里写进那个按值传参的副本，
+    // 调用方永远拿不到 handle —— 因为当时没有调用方，这个 bug 一直没被发现。
+    bool bind(const void* host_ptr, size_t bytes, int* handle, std::string* err);
 
     // y[rows] = W[rows, cols] · x[cols]
     void gemv(int key, const void* w, DType dtype, const float* x, float* y,

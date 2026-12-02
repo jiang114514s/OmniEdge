@@ -65,9 +65,28 @@ $ZIG c++ -target x86_64-windows-gnu -std=c++17 -O2 -ffp-contract=off -fno-fast-m
   [ OK ] KV 读取命中
   [ OK ] reset 保留前缀页
   [ OK ] 未写入的层返回 nullptr（不野指针）
+     simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101,
+                          int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+  [ OK ] 向量内核与标量内核数值一致（自检）
+  [ OK ] 整数点积与浮点参考相对误差 < 1%
+  [ OK ] 整数矩阵乘 4 行 kernel == 单行点积
+  [ OK ] OMNI_INT_DOT 开关生效
+  [ OK ] 大核选择：SM8550 三档频率 -> [7,3,4,5,6]
+  [ OK ] 大核按频率降序（最高频在最前）
+  [ OK ] 同频机器：全部核入选
+  [ OK ] 频率全未知：返回空交给兜底
   [ OK ] Arena 对齐分配
 
-全部通过（0 个失败）
+全部通过（0 个失败）    # 共 19 条
+```
+
+`test_hybrid` 是另一份（29 条），覆盖分片边界、零拷贝与上传两条权重路径、自动标定、失败回退，
+以及 host 指针对齐的算术（`align_host_import`）：
+
+```bash
+$ZIG c++ -target x86_64-windows-gnu -std=c++17 -O2 -mavx2 -mfma -ffp-contract=off \
+    -Icore_engine/include core_engine/tests/test_hybrid.cpp core_engine/src/*.cpp \
+    -o build/test_hybrid.exe && ./build/test_hybrid.exe
 ```
 
 跨语言对齐（`test_forward` vs `converter/omni_ref.py`，同一份 `models/tiny.omniex`，token = 1,2,3）：

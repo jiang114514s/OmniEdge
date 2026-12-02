@@ -37,6 +37,12 @@ public:
     int size() const { return n_threads_; }
     const CoreTopology& topology() const { return topo_; }
     const std::vector<int>& affinities() const { return affinities_; }
+
+    // 每个 worker **实际**跑在哪个 CPU 上，由 `current_cpu()`（sched_getcpu）在干活时采样。
+    // 与 affinities() 的区别很关键：affinities 是"我们想绑到哪"，这个是"内核真的把我们放哪"，
+    // docs/benchmark.md §1 的"线程落核"验的就是后者（绑定被调度器改回去时只有它能看出来）。
+    // 取不到 CPU 号的平台（Windows）里全是 -1。
+    const std::vector<int>& sampled_cpus() const { return sampled_cpus_; }
     uint64_t dispatch_count() const { return dispatch_.load(std::memory_order_relaxed); }
 
 private:
@@ -45,6 +51,7 @@ private:
 
     std::vector<std::thread> workers_;
     std::vector<int> affinities_;          // 每个 worker 绑定的核心（-1 = 不绑）
+    std::vector<int> sampled_cpus_;        // 实际采样到的 CPU（-1 = 还没采到）
     CoreTopology topo_;
     int n_threads_ = 1;
     std::mutex mu_;

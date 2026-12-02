@@ -16,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 #include <utility>
 #include <vector>
 
@@ -78,13 +79,17 @@ void cpu_gemv(const void* w, DType dtype, const float* x, float* y,
 
 class MockBackend final : public AccelBackend {
 public:
+    explicit MockBackend(bool zero_copy) : zero_copy_(zero_copy) {}
+
     bool init(std::string* err) override {
         (void)err;
-        info_.device = "mock (CPU 执行，保留调度语义)";
+        info_.device = zero_copy_ ? "mock (CPU 执行，零拷贝导入)"
+                                  : "mock (CPU 执行，无 host import -> staging 上传)";
         info_.api = "mock";
         info_.uma = true;
-        info_.external_host_memory = true;
-        info_.min_host_align = 64;
+        info_.external_host_memory = zero_copy_;
+        info_.zero_copy_capable = zero_copy_;
+        info_.min_host_align = zero_copy_ ? 64 : 0;
         return true;
     }
     const AccelInfo& info() const override { return info_; }
@@ -96,7 +101,18 @@ public:
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);
-        weights_[next_handle_] = {host_ptr, bytes};
+        if (zero_copy_) {
+            // 零拷贝：只记指针，一个字节都不搬
+            weights_[next_handle_] = {host_ptr, bytes};
+        } else {
+            // 兜底：等价于 device-local 分配 + staging 一次 vkCmdCopyBuffer。
+            // 这里真的复制一份并让 matvec 读副本 —— 这样"上传后算得对"才是被验证过的，
+            // 而不是"仍然读原指针所以当然对"。
+            copy_.assign(static_cast<const uint8_t*>(host_ptr),
+                         static_cast<const uint8_t*>(host_ptr) + bytes);
+            weights_[next_handle_] = {copy_.data(), bytes};
+            uploaded_bytes_ += bytes;
+        }
         *handle = next_handle_++;
         return true;
     }
@@ -131,9 +147,13 @@ public:
         return true;
     }
     double last_op_ms() const override { return last_ms_; }
+    uint64_t weights_uploaded_bytes() const override { return uploaded_bytes_; }
 
 private:
     AccelInfo info_;
+    bool zero_copy_ = true;
+    std::vector<uint8_t> copy_;
+    uint64_t uploaded_bytes_ = 0;
     std::mutex mu_;
     std::map<int, std::pair<const void*, size_t>> weights_;
     std::thread worker_;
@@ -143,8 +163,22 @@ private:
 
 }  // namespace
 
-std::unique_ptr<AccelBackend> make_mock_backend() {
-    auto b = std::make_unique<MockBackend>();
+// 见 omni_accel.h 的说明：向上取整 + 返回 shift，供 descriptor offset 使用。
+HostImport align_host_import(const void* ptr, uint64_t bytes, uint64_t align) {
+    HostImport r;
+    if (!ptr || bytes == 0) return r;
+    if (align == 0) align = 1;
+    const uint64_t p = reinterpret_cast<uintptr_t>(ptr);
+    const uint64_t rem = p % align;
+    r.shift = rem == 0 ? 0 : (align - rem);
+    r.aligned_ptr = static_cast<uintptr_t>(p + r.shift);
+    r.aligned_bytes = bytes + r.shift;
+    r.ok = true;
+    return r;
+}
+
+std::unique_ptr<AccelBackend> make_mock_backend(bool zero_copy) {
+    auto b = std::make_unique<MockBackend>(zero_copy);
     return b;
 }
 
