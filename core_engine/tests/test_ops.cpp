@@ -119,6 +119,61 @@ int main() {
         check(ok, "向量内核与标量内核数值一致（自检）");
     }
 
+    // ---- 6.4b 整数点积（Q4_0 × Q8_0）
+    // 这条路径不与浮点逐位一致（激活多了一次 Q8 量化），所以断言分两层：
+    //   1) SIMD 整数内核 == 标量整数内核（同一算术，只换分块顺序）—— 必须严格一致
+    //   2) 与浮点参考的相对误差在 1% 以内 —— 量化误差的边界，超过就是实现写错了
+    {
+        const int nb = 16;
+        const int64_t n = nb * omni::kQK;
+        std::vector<omni::block_q4_0> w4(static_cast<size_t>(nb));
+        std::vector<float> x(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) x[static_cast<size_t>(i)] = std::sin(0.11f * i) * 1.7f;
+        uint32_t st = 12345u;
+        for (int b = 0; b < nb; ++b) {
+            w4[static_cast<size_t>(b)].d = omni::fp32_to_fp16(0.01f + 0.001f * b);
+            for (int j = 0; j < 16; ++j) {
+                st = st * 1103515245u + 12345u;
+                const int lo = static_cast<int>((st >> 16) & 0x0F);
+                st = st * 1103515245u + 12345u;
+                const int hi = static_cast<int>((st >> 16) & 0x0F);
+                w4[static_cast<size_t>(b)].qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+        std::vector<omni::block_q8_0> xq(static_cast<size_t>(nb));
+        std::vector<int32_t> xs(static_cast<size_t>(nb));
+        omni::quantize_row_q8_0_sums(x.data(), xq.data(), xs.data(), n);
+
+        const float asimd = omni::vec_dot_q4_0_q8_0(w4.data(), xq.data(), xs.data(), n);
+        const float ref = omni::vec_dot_q4_0(w4.data(), x.data(), n);
+        const float rel = std::fabs(asimd - ref) / (1e-6f + std::fabs(ref));
+        check(rel < 0.01f, "整数点积与浮点参考相对误差 < 1%");
+
+        // 整行矩阵乘必须等于逐行点积
+        const int rows = 9;   // 故意不是 4 的倍数，覆盖 4 行 kernel 的尾巴
+        std::vector<omni::block_q4_0> wm(static_cast<size_t>(rows * nb));
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                wm[static_cast<size_t>(r * nb + b)] = w4[static_cast<size_t>((r + b) % nb)];
+            }
+        }
+        std::vector<float> ym(static_cast<size_t>(rows), 0.0f);
+        omni::matmul_q4_0_q8(wm.data(), rows, n, xq.data(), xs.data(), ym.data());
+        float maxd = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            const float expect = omni::vec_dot_q4_0_q8_0(
+                wm.data() + static_cast<int64_t>(r) * nb, xq.data(), xs.data(), n);
+            maxd = std::max(maxd, std::fabs(ym[static_cast<size_t>(r)] - expect));
+        }
+        check(maxd < 1e-4f, "整数矩阵乘 4 行 kernel == 单行点积");
+
+        // 开关必须真的生效（关闭后回到浮点语义）
+        omni::set_int_dot(false);
+        const bool off = !omni::int_dot_enabled();
+        omni::set_int_dot(true);
+        check(off && omni::int_dot_enabled(), "OMNI_INT_DOT 开关生效");
+    }
+
     // ---- 6.5 大核选择：真机踩坑的回归（SM8550 三档频率）
     {
         // OnePlus PKG110 / SM8550：cpu0-2=2016MHz, cpu3-6=2803MHz, cpu7=3187MHz

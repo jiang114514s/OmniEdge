@@ -102,3 +102,32 @@ threads   : 4 (mapped: caller + 3 workers)
 
 注意：**这是玩具模型的数字**（0.5M 参数），它的意义是证明"图能跑通、KV 页在增长、线程池在干活"，
 不是性能结论。真实 0.5B 的数字必须在手机上测（见 `docs/benchmark.md`）。
+
+## ARM / Android：想要整数点积就得开 dotprod
+
+`int_dot_enabled()` 的缺省值按架构定（理由见 `docs/benchmark.md` §7）：编译期定义了
+`__ARM_FEATURE_DOTPROD` 才默认启用 Q4_0×Q8_0 整数点积，否则走浮点 NEON 路径。
+
+```bash
+# 让 clang 打开 dotprod（ARMv8.2-A 及以上；SM8550 的 A715/A510 支持）
+# 方式一：直接给 CPU
+$ZIG c++ -target aarch64-linux-gnu -std=c++17 -O3 -mcpu=cortex_a78 \
+    -ffp-contract=off -Icore_engine/include tools/omni_cli.cpp core_engine/src/*.cpp -o omni_cli
+
+# 方式二（NDK / 系统 clang）：给 -march（注意 aarch64 的写法没有 "v8.2-"）
+clang++ --target=aarch64-linux-android24 -std=c++17 -O3 -march=armv8.2a+dotprod \
+    -ffp-contract=off -Icore_engine/include tools/omni_cli.cpp core_engine/src/*.cpp -o omni_cli
+```
+
+跑起来先看自检那行日志，它会同时打印整数内核和浮点内核的结果：
+
+```
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101,
+       int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+```
+
+`int PASS` 说明整数 SIMD 内核与标量整数内核一致；`(vs float ...)` 是量化误差本身，
+0.5861 → 0.5845 约 0.28%，属于 Q8 激活量化的正常范围。对不上会把 `int` 路径
+自动关掉（`g_int_dot_broken`），不会影响正确性。
+
+想强制开关（不经编译期判断）：`OMNI_INT_DOT=1` / `OMNI_INT_DOT=0`。

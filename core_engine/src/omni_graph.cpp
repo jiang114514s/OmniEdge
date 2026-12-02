@@ -1,6 +1,7 @@
 // core_engine/src/omni_graph.cpp
 #include "omni/omni_graph.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -323,8 +324,107 @@ static void matmul_batch_q4_avx2(const block_q4_0* w, int64_t row_offset, int64_
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// 整数版的多 token 融合 kernel。
+//
+// 与浮点版的区别只有一处，但很关键：权重不再"解包成 float"，而是保持 0..15 的
+// u8；x 侧是 Q8_0 的 int8。两者一个 maddubs 就是 16 个 MAC，比浮点版的
+// （解包 → cvtepi32_ps → fmadd）×4 少了三分之二的指令。
+// 每个 block 仍然只 load 一次权重，服务 T 个 token。
+// ---------------------------------------------------------------------------
+#if defined(__AVX2__)
+static inline float omni_hsum256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo);
+}
+
+static void matmul_batch_q4_int_avx2(const block_q4_0* w, int64_t row_offset, int64_t n_rows,
+                                     int64_t rows_global, int64_t cols,
+                                     const block_q8_0* XQ, const int32_t* XS,
+                                     float* Y, int64_t T) {
+    const int64_t nb = cols / kQK;
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const block_q4_0* wp = w + r * nb;
+        __m256 acc[8];
+        float corr[8];
+        for (int t = 0; t < T; ++t) {
+            acc[t] = _mm256_setzero_ps();
+            corr[t] = 0.0f;
+        }
+        for (int64_t i = 0; i < nb; ++i) {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp[i].qs));
+            const __m128i lo = _mm_and_si128(raw, mask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            const __m256i a = _mm256_set_m128i(hi, lo);
+            const float dw = fp16_to_fp32(wp[i].d);
+            for (int t = 0; t < T; ++t) {
+                const block_q8_0* xb = XQ + t * nb + i;
+                const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb->qs));
+                const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), ones);
+                const float dwx = dw * fp16_to_fp32(xb->d);
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(dwx), acc[t]);
+                corr[t] -= 8.0f * dwx * static_cast<float>(XS[t * nb + i]);
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            Y[t * rows_global + row_offset + r] = omni_hsum256(acc[t]) + corr[t];
+        }
+    }
+}
+#else
+// 没有 AVX2 的机器（ARM 走这条）：不融合，逐行逐 token 调整数点积。
+// 比浮点通用路径仍然快，因为省掉了 dequantize_row 的写+读。
+static void matmul_batch_q4_int_generic(const block_q4_0* w, int64_t row_offset, int64_t n_rows,
+                                       int64_t rows_global, int64_t cols,
+                                       const block_q8_0* XQ, const int32_t* XS,
+                                       float* Y, int64_t T) {
+    const int64_t nb = cols / kQK;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const block_q4_0* wp = w + r * nb;
+        for (int64_t t = 0; t < T; ++t) {
+            Y[t * rows_global + row_offset + r] =
+                vec_dot_q4_0_q8_0(wp, XQ + t * nb, XS + t * nb, cols);
+        }
+    }
+}
+#endif
+
 void Qwen2Runner::matmul_batch(const TensorView& w, const float* X, float* Y,
                                int64_t T, int64_t rows, int64_t cols) const {
+    // ---- 整数路径优先（prefill 也吃这条）----
+    if (w.dtype == DType::Q4_0 && T <= 8 && int_dot_enabled() && (cols % kQK) == 0) {
+        const int64_t nb = cols / kQK;
+        static thread_local std::vector<block_q8_0> t_q8;
+        static thread_local std::vector<int32_t> t_qsum;
+        if (static_cast<int64_t>(t_q8.size()) < T * nb) {
+            t_q8.resize(static_cast<size_t>(T * nb));
+            t_qsum.resize(static_cast<size_t>(T * nb));
+        }
+        for (int64_t t = 0; t < T; ++t) {
+            quantize_row_q8_0_sums(X + t * cols, t_q8.data() + t * nb,
+                                   t_qsum.data() + t * nb, cols);
+        }
+        const block_q8_0* XQ = t_q8.data();
+        const int32_t* XS = t_qsum.data();
+        const block_q4_0* wbase = static_cast<const block_q4_0*>(w.data);
+        pool_->parallel_for(rows, [wbase, nb, rows, cols, XQ, XS, Y, T](int64_t begin, int64_t end) {
+#if defined(__AVX2__)
+            matmul_batch_q4_int_avx2(wbase + begin * nb, begin, end - begin, rows, cols,
+                                     XQ, XS, Y, T);
+#else
+            matmul_batch_q4_int_generic(wbase + begin * nb, begin, end - begin, rows, cols,
+                                        XQ, XS, Y, T);
+#endif
+        });
+        return;
+    }
 #if defined(__AVX2__)
     // 融合路径只处理"T<=8 且权重是 Q4_0"的常见情形；其它情况走通用实现（正确性优先）
     if (w.dtype == DType::Q4_0 && T <= 8) {
@@ -379,6 +479,27 @@ void Qwen2Runner::matmul(const TensorView& w, const float* x, float* y,
     float* out = y;
     const TensorView* wt = &w;
     const float* xt = x;
+    const int64_t nb = cols / kQK;
+    static thread_local std::vector<block_q8_0> t_q8;
+    static thread_local std::vector<int32_t> t_qsum;
+    const bool use_int = int_dot_enabled() && nb > 0 && (cols % kQK) == 0 &&
+                         w.dtype == DType::Q4_0;
+    if (use_int) {
+        if (static_cast<int64_t>(t_q8.size()) < nb) {
+            t_q8.resize(static_cast<size_t>(nb));
+            t_qsum.resize(static_cast<size_t>(nb));
+        }
+        quantize_row_q8_0_sums(xt, t_q8.data(), t_qsum.data(), cols);
+        // 注意：t_q8 是 thread_local，工作线程里那份是空的 ——
+        // 必须把本线程算好的指针捕获进 lambda，不能让子线程自己去取。
+        const block_q8_0* xq = t_q8.data();
+        const int32_t* xs = t_qsum.data();
+        const block_q4_0* wbase = static_cast<const block_q4_0*>(wt->data);
+        pool_->parallel_for(rows, [wbase, xq, xs, out, cols, nb](int64_t begin, int64_t end) {
+            matmul_q4_0_q8(wbase + begin * nb, end - begin, cols, xq, xs, out + begin);
+        });
+        return;
+    }
     pool_->parallel_for(rows, [this, wt, xt, out, cols](int64_t begin, int64_t end) {
         for (int64_t r = begin; r < end; ++r) out[r] = dot_row(*wt, r, cols, xt);
     });
@@ -389,16 +510,60 @@ void Qwen2Runner::matmul_group(const TensorView* const* ws, const int64_t* rows_
     int64_t total = 0;
     for (int i = 0; i < n; ++i) total += rows_each[i];
 
+    // ---- 整数激活路径（decode 每 token 都走这里）----
+    // 一次量化、全部输出行共享：q/k/v 三块 + gate/up 两块各自是一次 matmul_group，
+    // 所以每个 token 只量化 2 次（hidden 一份给 qkv，一份给 ffn）。
+    const int64_t nb = cols / kQK;
+    static thread_local std::vector<block_q8_0> t_q8;
+    static thread_local std::vector<int32_t> t_qsum;
+    const bool use_int = int_dot_enabled() && nb > 0 && (cols % kQK) == 0;
+    const block_q8_0* xq = nullptr;
+    const int32_t* xs = nullptr;
+    if (use_int) {
+        if (static_cast<int64_t>(t_q8.size()) < nb) {
+            t_q8.resize(static_cast<size_t>(nb));
+            t_qsum.resize(static_cast<size_t>(nb));
+        }
+        quantize_row_q8_0_sums(x, t_q8.data(), t_qsum.data(), cols);
+        xq = t_q8.data();
+        xs = t_qsum.data();
+    }
+
+    // 分发粒度：4 行一组。
+    //
+    // 为什么不是 1 行：整数 4 行 kernel 把 xq 的 32 字节 load 和 d 的转换摊给 4 个输出行，
+    // 单行版本在这台机器上反而比浮点慢（实测 0.87 vs 0.71 ms / 4864×896）——
+    // 单行时每块两次 fp16→f32 的转换占了三分之一的时间。
+    //
+    // 为什么按张量边界切：q/k/v 的 4 行组刚好不会跨张量（896/128/128 都是 4 的倍数），
+    // 但这属于"格式巧合"，不能当契约用。所以这里显式按张量剩余行数截断，
+    // 截不齐的尾巴退回单行 —— 换一个 head_dim 不是 4 倍数的模型也不会算错。
     pool_->parallel_for(total, [&](int64_t begin, int64_t end) {
-        int which = 0;
-        int64_t base = 0;
-        for (int64_t r = begin; r < end; ++r) {
-            // 把"全局行号"映射到 (第几个张量, 张量内行号)；n 很小（2~3），线性扫即可
-            while (which + 1 < n && r >= base + rows_each[which]) {
-                base += rows_each[which];
+        int64_t r = begin;
+        while (r < end) {
+            int which = 0;
+            int64_t base = 0;
+            for (int i = 0; i < n; ++i) {
+                if (r < base + rows_each[i]) break;
+                base += rows_each[i];
                 ++which;
             }
-            ys[which][r - base] = dot_row(*ws[which], r - base, cols, x);
+            const int64_t rr = r - base;
+            const int64_t avail = std::min(end - r, rows_each[which] - rr);
+            const bool is_q4 = ws[which]->dtype == DType::Q4_0;
+            if (use_int && is_q4 && avail >= 4) {
+                const int64_t groups = avail / 4;
+                matmul_q4_0_q8(static_cast<const block_q4_0*>(ws[which]->data) + rr * nb,
+                               groups * 4, cols, xq, xs, ys[which] + rr);
+                r += groups * 4;
+            } else if (use_int && is_q4) {
+                const auto* p = static_cast<const block_q4_0*>(ws[which]->data) + rr * nb;
+                ys[which][rr] = vec_dot_q4_0_q8_0(p, xq, xs, cols);
+                r += 1;
+            } else {
+                ys[which][rr] = dot_row(*ws[which], rr, cols, x);
+                r += 1;
+            }
         }
     });
 }

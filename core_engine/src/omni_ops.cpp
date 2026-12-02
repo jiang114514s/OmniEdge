@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // ---------------------------------------------------------------------------
@@ -387,6 +388,261 @@ static void matmul_q4_0_8rows(const block_q4_0* w, int64_t n_rows, int64_t n_col
 // 与其祈祷对齐，不如在 load 时用一组确定性数据对拍一次；对不上就永久退回标量
 // （慢但正确），并把结论写进日志。
 // ---------------------------------------------------------------------------
+// ===========================================================================
+// 整数点积：Q4_0 权重 × Q8_0 激活
+//
+// 为什么这条路径值得单独写一整套：浮点路径每个权重都要
+//   解包 → 减 8 → cvtepi32_ps → fmadd
+// 四步。整数路径用 maddubs / vdotq 一条指令吃 32 个 MAC，只在每个 block
+// 结束时乘一次 dw·dx。ARM 上 vdotq_s32 是 4 个 int32 通道各吃 4 对 int8，
+// 一条指令 16 个 MAC —— 这就是 llama.cpp 在手机 CPU 上的核心手段。
+//
+// 偏置：半字节是 0..15 的无偏值，真值是 (q-8)。所以
+//   Σ (q-8)·qx = Σ q·qx − 8·Σ qx
+// 后一项按 block 预先算好（xsum），每块只多一次标量乘减。
+// ===========================================================================
+namespace {
+
+int g_int_dot_mode = -1;          // -1 未定 / 0 关 / 1 开
+bool g_int_dot_broken = false;    // 自检发现整数内核算错时置真
+
+}  // namespace
+
+bool int_dot_enabled() {
+    if (g_int_dot_mode < 0) {
+        const char* e = std::getenv("OMNI_INT_DOT");
+        if (e) {
+            const bool off = (e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F');
+            g_int_dot_mode = off ? 0 : 1;
+        } else {
+            // 缺省值按架构定，不是"图省事"：
+            //
+            // x86 AVX2 实测（本机，真实 0.5B，单线程 decode）：
+            //   float 单行点积 13.19 tok/s vs 整数 4 行 11.39 tok/s —— 整数路径慢 14%。
+            //   逐形状看（docs/benchmark.md §5）：cols=896 的 FFN/注意力投影上整数慢 5~17%，
+            //   只有 cols=151936 那种超宽行整数才快 20%。因为 AVX2 的 vfmaddps
+            //   吞吐是 8 个 MAC/指令，整数 maddubs 也才 16 个，还要额外做 i32→f32 转换，
+            //   换算下来没有净收益。
+            //
+            // ARM 不一样：NEON 浮点 vmlaq 是 4 个 MAC/指令，而 vdotq_s32 是 16 个 ——
+            //   才是这条路径真正的主场。所以只在编译期确认有 dotprod 时才默认开。
+            //   没有 dotprod 的 aarch64 只能走 vmull+vpadal（8 个 MAC/指令），
+            //   收益不明显但也不亏，交给人用 OMNI_INT_DOT=1 自己决定。
+#if defined(__ARM_FEATURE_DOTPROD)
+            g_int_dot_mode = 1;
+#else
+            g_int_dot_mode = 0;
+#endif
+        }
+    }
+    return g_int_dot_mode == 1 && !g_int_dot_broken;
+}
+
+void set_int_dot(bool on) { g_int_dot_mode = on ? 1 : 0; }
+
+// x 量化成 Q8_0，同时把每块的 Σ qx 算出来（整数路径要用来补 -8 偏置）。
+// 注意：这里存进 block 的 d 是 fp16 舍入后的值，后续必须用 fp16_to_fp32 取回，
+// 否则与 dequantize 的语义差一个 fp16 尾数 —— 这种错在随机数上测不出来，
+// 只有真模型跑几十个 token 后才会显形。
+void quantize_row_q8_0_sums(const float* x, block_q8_0* dst, int32_t* sums, int64_t n) {
+    const int64_t nb = n / kQK;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float* xb = x + i * kQK;
+        float amax = 0.0f;
+        for (int j = 0; j < kQK; ++j) amax = std::max(amax, std::fabs(xb[j]));
+        amax = std::max(amax, 1e-8f);
+        const float d = amax / 127.0f;
+        const float id = 1.0f / d;
+        dst[i].d = fp32_to_fp16(d);
+        int32_t s = 0;
+        for (int j = 0; j < kQK; ++j) {
+            int q = nearest_int(xb[j] * id);
+            q = std::min(127, std::max(-127, q));
+            dst[i].qs[j] = static_cast<int8_t>(q);
+            s += q;
+        }
+        sums[i] = s;
+    }
+}
+
+static float vec_dot_q4_0_q8_0_scalar(const block_q4_0* w, const block_q8_0* xq,
+                                      const int32_t* xsum, int64_t n) {
+    const int64_t nb = n / kQK;
+    float sum = 0.0f;
+    for (int64_t i = 0; i < nb; ++i) {
+        const int8_t* qs = xq[i].qs;
+        int32_t isum = 0;
+        for (int j = 0; j < 16; ++j) {
+            isum += static_cast<int32_t>(w[i].qs[j] & 0x0F) * qs[j];
+            isum += static_cast<int32_t>((w[i].qs[j] >> 4) & 0x0F) * qs[j + 16];
+        }
+        isum -= 8 * xsum[i];
+        sum += fp16_to_fp32(w[i].d) * fp16_to_fp32(xq[i].d) * static_cast<float>(isum);
+    }
+    return sum;
+}
+
+#if defined(__AVX2__)
+static inline float omni_hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo);
+}
+
+// 把 16 字节半字节按"低半字节在前、高半字节在后"摊成 32 个 0..15 的 u8 ——
+// 这个顺序正好与 block_q8_0.qs 的 32 个 int8 一一对应，所以两边都能直接 load。
+static inline __m256i omni_q4_nibbles_to_u8(__m128i raw) {
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(raw, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+    return _mm256_set_m128i(hi, lo);
+}
+
+static float vec_dot_q4_0_q8_0_avx2(const block_q4_0* w, const block_q8_0* xq,
+                                    const int32_t* xsum, int64_t n) {
+    const int64_t nb = n / kQK;
+    const __m256i ones = _mm256_set1_epi16(1);
+
+    // 4 条独立累加器。
+    //
+    // 这条不是"为了好看"：单累加器版本实测比浮点路径还慢（0.82ms vs 0.71ms / 4864×896）。
+    // 原因是 vfmadd 延迟 4 周期，而每块的计算（load → and/shr → maddubs → madd → cvt）
+    // 只有 ~6 周期吞吐，于是 acc 的那条链把流水线卡死了。
+    // 拆成 4 条链后每块之间互不依赖，吞吐才跑满。
+    // 教训：整数内核指令数少 ≠ 更快，吞吐型和延迟型是两回事。
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    float corr0 = 0.0f, corr1 = 0.0f, corr2 = 0.0f, corr3 = 0.0f;
+
+    auto one_block = [&](int64_t i, __m256& acc, float& corr) {
+        const __m256i a = omni_q4_nibbles_to_u8(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(w[i].qs)));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[i].qs));
+        // a 无符号 0..15、b 有符号 int8 → maddubs 正好是 u8×i8。
+        // 一对最多 15×127×2 = 3810，塞得进 i16，不会溢出。
+        const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), ones);
+        const float dwx = fp16_to_fp32(w[i].d) * fp16_to_fp32(xq[i].d);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(dwx), acc);
+        corr -= 8.0f * dwx * static_cast<float>(xsum[i]);
+    };
+
+    int64_t i = 0;
+    for (; i + 4 <= nb; i += 4) {
+        one_block(i + 0, acc0, corr0);
+        one_block(i + 1, acc1, corr1);
+        one_block(i + 2, acc2, corr2);
+        one_block(i + 3, acc3, corr3);
+    }
+    for (; i < nb; ++i) one_block(i, acc0, corr0);
+
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    return omni_hsum256_ps(acc0) + ((corr0 + corr1) + (corr2 + corr3));
+}
+
+// 4 行一批：xq 的 load 与 xsum 被 4 个输出行共享。
+static void matmul_q4_0_q8_avx2(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
+                                const block_q8_0* xq, const int32_t* xsum, float* y) {
+    const int64_t nb = n_cols / kQK;
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+
+    int64_t r = 0;
+    for (; r + 4 <= n_rows; r += 4) {
+        __m256 acc[4];
+        float corr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = 0; k < 4; ++k) acc[k] = _mm256_setzero_ps();
+        const block_q4_0* rows[4];
+        for (int k = 0; k < 4; ++k) rows[k] = w + (r + k) * nb;
+
+        for (int64_t i = 0; i < nb; ++i) {
+            const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[i].qs));
+            const float dx = fp16_to_fp32(xq[i].d);
+            const float xs = static_cast<float>(xsum[i]);
+            for (int k = 0; k < 4; ++k) {
+                const block_q4_0* p = rows[k] + i;
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p->qs));
+                const __m128i lo = _mm_and_si128(raw, mask);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+                const __m256i a = _mm256_set_m128i(hi, lo);
+                const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), ones);
+                const float dwx = fp16_to_fp32(p->d) * dx;
+                acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(dwx), acc[k]);
+                corr[k] -= 8.0f * dwx * xs;
+            }
+        }
+        for (int k = 0; k < 4; ++k) y[r + k] = omni_hsum256_ps(acc[k]) + corr[k];
+    }
+    for (; r < n_rows; ++r) y[r] = vec_dot_q4_0_q8_0_avx2(w + r * nb, xq, xsum, n_cols);
+}
+#endif  // __AVX2__
+
+#if defined(OMNI_NEON)
+static float vec_dot_q4_0_q8_0_neon(const block_q4_0* w, const block_q8_0* xq,
+                                    const int32_t* xsum, int64_t n) {
+    const int64_t nb = n / kQK;
+    float sum = 0.0f;
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8x16_t q = vld1q_u8(w[i].qs);
+        const int8x16_t lo = vreinterpretq_s8_u8(vandq_u8(q, mask));
+        const int8x16_t hi = vreinterpretq_s8_u8(vshrq_n_u8(q, 4));
+        const uint8_t* xp = reinterpret_cast<const uint8_t*>(xq[i].qs);
+        const int8x16_t xl = vreinterpretq_s8_u8(vld1q_u8(xp));
+        const int8x16_t xh = vreinterpretq_s8_u8(vld1q_u8(xp + 16));
+
+#if defined(__ARM_FEATURE_DOTPROD)
+        // ARMv8.2-A dotprod：一条指令 4 通道 × 4 对 int8
+        int32x4_t acc = vdupq_n_s32(0);
+        acc = vdotq_s32(acc, lo, xl);
+        acc = vdotq_s32(acc, hi, xh);
+        const int32_t isum = vaddvq_s32(acc) - 8 * xsum[i];
+        sum += fp16_to_fp32(w[i].d) * fp16_to_fp32(xq[i].d) * static_cast<float>(isum);
+#else
+        // 无 dotprod 的通用 aarch64：vmull 成 i16 再 vpadal 累加
+        int32x4_t acc = vdupq_n_s32(0);
+        acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(lo), vget_low_s8(xl)));
+        acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(lo), vget_high_s8(xl)));
+        acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(hi), vget_low_s8(xh)));
+        acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(hi), vget_high_s8(xh)));
+        const int32_t isum = vaddvq_s32(acc) - 8 * xsum[i];
+        sum += fp16_to_fp32(w[i].d) * fp16_to_fp32(xq[i].d) * static_cast<float>(isum);
+#endif
+    }
+    return sum;
+}
+#endif  // OMNI_NEON
+
+float vec_dot_q4_0_q8_0(const block_q4_0* w, const block_q8_0* xq,
+                        const int32_t* xsum, int64_t n) {
+#if defined(OMNI_NEON)
+    if (!g_force_scalar) return vec_dot_q4_0_q8_0_neon(w, xq, xsum, n);
+#elif defined(__AVX2__)
+    if (!g_force_scalar) return vec_dot_q4_0_q8_0_avx2(w, xq, xsum, n);
+#endif
+    return vec_dot_q4_0_q8_0_scalar(w, xq, xsum, n);
+}
+
+void matmul_q4_0_q8(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
+                    const block_q8_0* xq, const int32_t* xsum, float* y) {
+    // 行内串行、行间由调用方并行 —— 与 float 版本同样的确定性约定。
+#if defined(__AVX2__)
+    if (!g_force_scalar) {
+        matmul_q4_0_q8_avx2(w, n_rows, n_cols, xq, xsum, y);
+        return;
+    }
+#endif
+    const int64_t nb = n_cols / kQK;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        y[r] = vec_dot_q4_0_q8_0(w + r * nb, xq, xsum, n_cols);
+    }
+}
+
 bool omni_simd_selfcheck(std::string* detail) {
     block_q4_0 w4[2]{};
     block_q8_0 w8[2]{};
@@ -408,16 +664,30 @@ bool omni_simd_selfcheck(std::string* detail) {
     const float s8 = vec_dot_q8_0_scalar(w8, x, 2 * kQK);
     const float tol = 1e-3f * (1.0f + std::fabs(s4) + std::fabs(s8));
     const bool ok = std::fabs(a4 - s4) < tol && std::fabs(a8 - s8) < tol;
+
+    // ---- 整数点积自检 ----
+    // 必须在 g_force_scalar 被置真之前跑，否则调度器会直接给标量实现，
+    // 两边恒等 —— 那就等于没测。
+    block_q8_0 xq[2]{};
+    int32_t xsum[2]{};
+    quantize_row_q8_0_sums(x, xq, xsum, 2 * kQK);
+    const float qi = vec_dot_q4_0_q8_0(w4, xq, xsum, 2 * kQK);
+    const float qs_ref = vec_dot_q4_0_q8_0_scalar(w4, xq, xsum, 2 * kQK);
+    const bool ok_i = std::fabs(qi - qs_ref) < 1e-3f * (1.0f + std::fabs(qs_ref));
+    if (!ok_i) g_int_dot_broken = true;
+
     if (!ok) g_force_scalar = true;
     if (detail) {
-        char buf[256];
+        char buf[320];
         std::snprintf(buf, sizeof(buf),
-                      "simd selfcheck %s: q4 %.6f vs %.6f, q8 %.6f vs %.6f%s",
+                      "simd selfcheck %s: q4 %.6f vs %.6f, q8 %.6f vs %.6f, "
+                      "int %s %.6f vs %.6f (vs float %.6f)%.*s",
                       ok ? "PASS" : "FAIL", a4, s4, a8, s8,
-                      ok ? "" : " -> 已退回标量内核");
+                      ok_i ? "PASS" : "FAIL", qi, qs_ref, s4,
+                      !ok ? 24 : 0, !ok ? " -> 已退回标量内核" : "");
         *detail = buf;
     }
-    return ok;
+    return ok && ok_i;
 }
 
 void matmul_q4_0(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
