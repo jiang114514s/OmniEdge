@@ -191,7 +191,7 @@ for t in /proc/$(pgrep omni_cli_v3|head -1)/task/*; do \
 
 1. 在 **OnePlus PKG110 / SM8550** 上用 **3~4 线程**，prefill 32 tok **3866 ms**，decode **3.0~4.6 tok/s**（v3 修复后）；
 2. 与「不加绑定」的对照：修复拓扑判定后 3 线程 decode **+103%**、prefill **-68%**（原实现把所有线程钉在 cpu7 单核）；
-3. 与 llama.cpp（同量化 Q4_K_M、4 线程，`/data/local/tmp/lc`）相比仍有数量级差距，
+3. （**历史结论，已在 v0.7 失效，见下方注记**）与 llama.cpp（同量化 Q4_K_M、4 线程，`/data/local/tmp/lc`）相比仍有数量级差距，
    差距来源一句话：**当时的 `core_engine` ARM 分支是纯标量实现**，且 tied embedding 让输出层每 token 都做
    151936×896 的 q8_0 标量点积。
 
@@ -199,6 +199,11 @@ for t in /proc/$(pgrep omni_cli_v3|head -1)/task/*; do \
    > `vec_dot_q4_0_neon` / `vec_dot_q8_0_neon` 都在，并带运行时对拍），
    > 同一台 SM8550 上 decode 中位数已达 **12.12 tok/s**（峰值 15.87）。
    > 原文保留是为了留下"为什么当初慢"的证据，别当成现状引用。
+   >
+   > 另外：**"与 llama.cpp 的数量级差距"这句也没有重新量过**。NEON 之后差距肯定缩小了，
+   > 但缩小到多少没有数据 —— 所以要下"还差多少"的结论，必须在同一台机上重新跑一遍
+   > `llama.cpp` 的对照，不能凭旧印象说。这是本文件里唯一一条"结论过期且未重测"的项，
+   > 标在这里而不是删掉，是为了让下一个人知道该补什么。
 
 ## 6. 本次真机跑测暴露的三个缺陷（按严重性）
 

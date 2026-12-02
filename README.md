@@ -109,6 +109,9 @@ omni_cli kernel-bench 896 4864 151936 5     # hidden ffn vocab 重复次数
 | 4864×896（gate/up） | 0.79 ms | 0.85 ms | **+7%** |
 | 8192×896（lm_head 前 8192 行） | 1.47 ms | 1.69 ms | **+15%** |
 
+> 上面三行是**一次测量**（同机连跑三次会有 ±5% 波动，详见 `tools/bench_shapes.cpp`；
+> 超宽行那种形状波动能到 3 倍，所以本表只列 cols=896 的稳定形状）。
+
 机理和取舍全写在 [`docs/benchmark.md`](docs/benchmark.md) §7：AVX2 的 `vfmaddps` 已经是
 8 MAC/指令，整数链路要 3.5 条指令才做完 16 MAC，换算下来持平；而 ARM 的 `vdotq_s32`
 是 **16 MAC/1 指令**，对 NEON 浮点的 4 MAC 是 4×，所以 `__ARM_FEATURE_DOTPROD`
