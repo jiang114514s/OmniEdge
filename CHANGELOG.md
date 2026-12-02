@@ -2,6 +2,59 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.1] - 2026-12-02
+
+### Fixed — 发布工具的两个 bug（都是发 v0.10.0 时暴露的）
+
+1. **`release.py official` 永远认为"累计 dev = 0"**。判断写的是
+   `"v%d.%d.0-dev." % (...) == target`，而 `target` 是 `v0.10.0` —— 一个带 `-dev.` 前缀、
+   一个不带，条件恒为假。`cmd_dev` 里有 `while tag in existing` 兜底把编号顶上去，
+   所以 dev 编号一直是对的，把这个 bug 掩盖了；但 `official` 的计数没有兜底，
+   于是 10 个 dev 全部就绪却拒绝发正式版。改成比**基版本**。
+2. **GitCode 同步偶发 `400 The path cannot be created: X ,because X already exist`**，
+   每次随机几个文件。根因不是 GitCode：脚本先 `GET` 取远端 sha，取不到就当成新文件
+   走 `POST`；而那个 `GET` 会**偶发失败**（超时 / 返回体缺 `content`），于是对已存在的
+   文件 `POST` → 400。现在 `GET` 最多重试 3 次，且 `POST` 撞"已存在"时会重新取 sha 再 `PUT`。
+   修完一轮同步：`changed=5 unchanged=101 failed=0`。
+
+### Changed
+
+- 正式版 `v0.10.0` 的 release notes 在两个平台上都换成了 `CHANGELOG.md` 的 `## [0.10.0]` 段
+  （之前 GitHub 上是整份 CHANGELOG）。GitCode 的 release 对象不暴露 `id`，
+  但 `PATCH /releases/{tag}` 可用 —— 记下来省得下次再试。
+## [0.10.0] - 2026-12-02
+
+> 第 10 个开发版之后的正式版。规则见 [`docs/release-policy.md`](docs/release-policy.md)：
+> 10 个 dev + CI 全绿 → 出一个 0.1 递增的正式版，失败的 dev 自动删除。
+
+### 这一版的核心变化
+
+| 方向 | 变化 | 实测/证据 |
+|---|---|---|
+| **Vulkan** | 修掉真机 bring-up 的三个 bug：主机指针扩展查错层级、`vkGetMemoryHostPointerPropertiesEXT` 需 `vkGetDeviceProcAddr` 动态取址、无 `VK_EXT_external_memory_host` 时用 device-local + staging 一次上传兜底 | 编译期 + mock 后端验证；**真实 GPU 吞吐仍待真机** |
+| **内核** | 整数点积 Q4_0×Q8_0（AVX2 `maddubs` / ARM `vdotq_s32`）；浮点内核拆掉累加器依赖链 | 896×896 −26%；端到端在噪声内 |
+| **可裁决性** | 新增 `omni_cli kernel-bench`：不加载模型，一条命令在目标机器上比出「整数 vs 浮点」该开哪个 | x86 上整数不划算 → x86 默认关，`__ARM_FEATURE_DOTPROD` 默认开 |
+| **线程** | CLI 默认线程数按平台定：Android 4、其它 `min(8, hardware_concurrency)` | 桌面 4→8 线程 decode 13.5 → **14.8 tok/s（+12%）** |
+| **文档** | 改掉三条过期/错误表述（parity 的 RoPE 语义、`omni_ops.cpp` 的 NEON 注释、`PACKAGE_README.md` 的历史结论） | 见 dev.9 |
+
+### 数字（都在本机跑出来，命令可复现）
+
+| 项 | 值 |
+|---|---|
+| 真实 0.5B 桌面 decode（x86 AVX2，8 线程，3 次中位数） | **14.4~15.0 tok/s** |
+| 真实 0.5B 桌面 prefill 24 tok | **778~806 ms** |
+| 同机标量（单线程）基线 | 3.63 tok/s / 165 ms/token → **4.1× / 5.1×** |
+| 真机 OnePlus PKG110 / SM8550（4 线程） | decode 12.12 tok/s 中位数（peak 15.87），prefill 见 `docs/benchmark.md` §3 |
+| C++ 单测 / Python 单测 | 19/19、12/12 |
+| C++ ↔ numpy 参考对齐（0.5B） | 最大绝对误差 9.5e-05，argmax 一致 |
+
+### 还没做（写在正式版里，不藏）
+
+1. **Vulkan 真实吞吐**：本机无 Vulkan loader、无 GPU，三个修复都来自对 Android 端报错的代码级推断，
+   必须在设备上用 `OMNI_VK=1 omni_cli bench-median` 复测后才算数。
+2. **整数点积的 ARM 实测**：x86 上已证不划算，ARM+dotprod 只是理论上 4×。
+   设备上跑 `omni_cli kernel-bench` 即可裁决，负的就把默认值改成开。
+3. **Q8_0 的 lm_head**：它是字节带宽受限，换算术收益为零 —— 要提速只能少读字节，属于格式层改动。
 ## [0.10.0-dev.10] - 2026-12-02
 
 ### Changed — CLI 的默认线程数改成按平台定（桌面 +12%）

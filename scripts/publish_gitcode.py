@@ -97,28 +97,53 @@ def main() -> int:
     for p in pub.collect():
         rel = p.relative_to(ROOT).as_posix()
         raw = p.read_bytes()
-        st, cur = cli.call("GET", repo_path + "/contents/" + urllib.parse.quote(rel))
-        sha = None
-        if st == 200 and isinstance(cur, dict) and cur.get("content"):
-            if hashlib.sha256(base64.b64decode(cur["content"])).hexdigest() == hashlib.sha256(raw).hexdigest():
-                same += 1
-                continue
-            sha = cur.get("sha")
+        url = repo_path + "/contents/" + urllib.parse.quote(rel)
         if not raw:
             raw = b"\n"                              # GitCode 不接受空文件
         payload = {"content": base64.b64encode(raw).decode(),
                    "message": "chore: sync " + rel, "branch": args.branch}
+
+        def remote_sha():
+            """取远端 blob 的 sha 与内容 sha256；取不到返回 (None, None)。
+
+            这里的 GET 会**偶发失败**（真机上见过 403/超时/返回体缺 content），
+            而原来的写法是"取不到 sha 就当新文件 POST"，于是 POST 撞上
+            "The path cannot be created: X ,because X already exist" 400。
+            每次随机几个文件报这个错，看起来像 GitCode 的 bug，其实是这一条的分支写漏了。
+            """
+            for _ in range(3):
+                st, cur = cli.call("GET", url)
+                if st == 200 and isinstance(cur, dict):
+                    sha = cur.get("sha")
+                    if cur.get("content"):
+                        return sha, hashlib.sha256(base64.b64decode(cur["content"])).hexdigest()
+                    if sha:
+                        return sha, None
+                time.sleep(1.5)
+            return None, None
+
+        sha, remote_hash = remote_sha()
+        if remote_hash is not None and remote_hash == hashlib.sha256(raw).hexdigest():
+            same += 1
+            continue
+
         if sha:
             payload["sha"] = sha
-            st2, res = cli.call("PUT", repo_path + "/contents/" + urllib.parse.quote(rel), payload)
+            st2, res = cli.call("PUT", url, payload)
         else:
-            st2, res = cli.call("POST", repo_path + "/contents/" + urllib.parse.quote(rel), payload)
+            st2, res = cli.call("POST", url, payload)
+        # POST 撞"已存在" → 说明 GET 没拿到 sha，重新取一次再 PUT（不要直接放弃）
+        if st2 == 400 and "already exist" in str(res).lower():
+            sha2, _ = remote_sha()
+            if sha2:
+                payload["sha"] = sha2
+                st2, res = cli.call("PUT", url, payload)
         if st2 in (200, 201):
             changed += 1
             print("  ~ " + rel, flush=True)
         else:
             failed += 1
-            print("  FAIL %s (%s) %s" % (rel, st2, str(res)[:120]), file=sys.stderr, flush=True)
+            print("  FAIL %s (%s) %s" % (rel, st2, str(res)[:160]), file=sys.stderr, flush=True)
         time.sleep(1.0)
 
     print("sync done: changed=%d unchanged=%d failed=%d" % (changed, same, failed))
