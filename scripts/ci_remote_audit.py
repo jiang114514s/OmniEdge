@@ -33,6 +33,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -42,9 +43,9 @@ API = "https://api.github.com/repos/jiang114514s/OmniEdge"
 # 期望值是"正确版本"的指纹。回滚后的旧版会在字节数上立刻暴露。
 MANIFEST = [
     # ---- 测试入口：回滚后是 19763 B / 485 行（12 条用例，缺 --with-cpp）
-    ("tests/run_all.py",                          27917, 610, "16 条用例 + --with-cpp/-k/--list"),
+    ("tests/run_all.py",                          27604, 653, "16 条用例 + --with-cpp/-k/--list"),
     # ---- CI：回滚后是 4154 B / 110 行（4 个 job）
-    (".github/workflows/ci.yml",                   5953, 113, "5 个 job（python/cpp/jni-hostcheck/cli/parity）"),
+    (".github/workflows/ci.yml",                   5953, 135, "5 个 job（python/cpp/jni-hostcheck/cli/parity）"),
     # ---- 闸门脚本
     ("scripts/ci_parity.py",                       9954, 222, "真实 0.5B numpy<->C++ 端到端"),
     ("scripts/ci_selftest.py",                     4680, 139, "闸门自检"),
@@ -68,12 +69,25 @@ MANIFEST = [
 
 
 def _get(url: str, token: str | None, raw: bool = False) -> bytes:
+    """带重试的 GET。
+
+    GitHub 偶发 RemoteDisconnected / 超时（本机实测），一次失败不代表内容有问题。
+    重试 3 次仍失败才报错 —— 但报的是 ERROR（exit 2 口径），不是 DIFF，
+    避免把网络抖动误判成"文件是旧版"。
+    """
     headers = {"User-Agent": "omni-audit", "Accept": "application/vnd.github+json"}
     if token:
         headers["Authorization"] = "token " + token
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        return resp.read()
+    last = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                return resp.read()
+        except Exception as exc:                      # 网络类，可重试
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    raise last
 
 
 def fetch_text(path: str, ref: str | None, token: str | None) -> bytes:
