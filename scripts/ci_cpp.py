@@ -197,6 +197,61 @@ def build_one(cc, prefix, shadow: Path, build_dir: Path, name: str, target: str,
     return name, True, out.strip(), dt
 
 
+# 本批次参与编译的源文件集合（build_one 里登记），供 compile failure 快照检查用。
+_COMPILE_INPUTS = []
+
+
+def note_compile_inputs(shadow: Path) -> None:
+    """登记本批次会参与编译的源文件；编译失败时用来判断"是不是编到了半截快照"。"""
+    global _COMPILE_INPUTS
+    files = [p for p in (shadow / "core_engine" / "src").glob("*.cpp")]
+    files += [p for p in (shadow / "core_engine" / "tests").glob("*.cpp")]
+    files += [p for p in (shadow / "tools").glob("*.cpp")]
+    files += [p for p in (shadow / "core_engine" / "include").rglob("*.h")]
+    _COMPILE_INPUTS = sorted(files)
+
+
+def recently_modified(shadow: Path, window_s: float = 120.0):
+    """返回 [(相对路径, 秒数)]：最近 window_s 秒内被写过的编译输入，按新到旧排序。
+
+    为什么需要这个（v0.11 dev.5 的真实事故）：工作区是多 agent 共享的，我这边在编译，
+    kernel 那边在同一个文件上写。我撞上过一次半截状态：整份 test_forward.cpp 被逐行包进
+    字符串字面量里，zig 报出成片的 `missing terminating '"' character` +
+    `function definition is not allowed here`。那条报错**看起来像源码坏了**，
+    两分钟后重跑却 100% 通过 —— 因为源码写完了。
+    这个函数不改变退出码（失败就是失败），只负责在失败信息里补一句
+    "谁在动、多久前动的"，把"该重跑"和"该查 bug"区分开。
+    """
+    if not _COMPILE_INPUTS:
+        note_compile_inputs(shadow)
+    now = time.time()
+    hits = []
+    for p in _COMPILE_INPUTS:
+        try:
+            age = now - p.stat().st_mtime
+        except OSError:
+            continue
+        if age <= window_s:
+            try:
+                rel = str(p.relative_to(shadow))
+            except ValueError:
+                rel = str(p)
+            hits.append((rel, age))
+    hits.sort(key=lambda x: x[1])
+    return hits
+
+
+def snapshot_warning(shadow: Path) -> str:
+    """编译失败时的补充说明；没有近期写盘就返回空串（不制造噪音）。"""
+    hits = recently_modified(shadow)
+    if not hits:
+        return ""
+    parts = ["%s（%.0fs 前被修改）" % (rel, age) for rel, age in hits[:6]]
+    more = "" if len(hits) <= 6 else "，另有 %d 个文件" % (len(hits) - 6)
+    return ("[ci_cpp] 警告：编译期间源文件正在变动：" + "、".join(parts) + more +
+            " —— 这次失败可能是快照不一致，请隔几秒重跑一次；**退出码仍是失败，不做豁免**。" )
+
+
 def extra_target(target: str) -> list:
     """--target mingw：显式让 zig 走 x86_64-windows-gnu（老版 zig 的 c++ 默认目标是 msvc）。"""
     if target == "mingw" and IS_WIN:
@@ -215,40 +270,151 @@ def run_one(build_dir: Path, name: str, test_args):
     return name, proc.returncode, body, dt
 
 
+# --- 三态标记的解析规则 -----------------------------------------------------
+#
+# 为什么不能"按行首前缀"数（v0.11.1 整改）：
+#   旧实现逐行判断 line.startswith("[ OK ]") / ("[FAIL]") / ("[SKIP]")，
+#   依赖一个从未写下来的隐含约定：**一行只含一个标记**。任何一个人把输出改成
+#   "[ OK ] a  [ OK ] b" 或把三态写在同一行，计数立刻错，而且是**静默错**：
+#   日志看着没问题，汇总数字却是假的。这正是"闸门看起来在、其实没验"的变种。
+#
+# 另一个更隐蔽的洞：[CHECK-SITES] 这一行长这样
+#     [CHECK-SITES] 4  ([OK] 2 / [FAIL] 1 / [SKIP] 1)
+#   里面的 [OK]/[FAIL]/[SKIP] 是**计数位的模板**，不是真实标记。所以处理顺序必须是：
+#   先把整行 [CHECK-SITES] 抠掉，剩下的文本再全扫。
+OK_RE = re.compile(r"\[\s*OK\s*\]")
+FAIL_RE = re.compile(r"\[FAIL\]")
+SKIP_RE = re.compile(r"\[SKIP\]")
+SITE_RE = re.compile(
+    r"\[CHECK-SITES\]\s+(\d+)\s*\(\s*\[OK\]\s*(\d+)\s*/\s*\[FAIL\]\s*(\d+)"
+    r"\s*/\s*\[SKIP\]\s*(\d+)\s*\)")
+
+
 def tally(text: str):
-    """解析一个测试二进制的三态计数与 [CHECK-SITES]。
+    """解析三态计数与 [CHECK-SITES]，并做自洽性判定。
 
-    判据是 fail == 0 且 skip == 0，不是"没看到 FAIL 就算过"。
-    SKIP 必须显式可见且带原因（格式 [SKIP] <组>：<原因>）。
+    返回 (n_ok, n_fail, n_skip, sites, c_ok, c_fail, c_skip, problems)：
+      n_*     —— ci_cpp 自己从日志里数出来的
+      sites   —— 测试运行时自报的断言调用次数（[CHECK-SITES] N）
+      c_*     —— [CHECK-SITES] 括号里自报的三态条数
+      problems—— 字符串列表，每条都是一个**必须判失败**的不自洽
 
-    [CHECK-SITES] 由测试自己在运行时累计打印，这里拿它与
-    [OK]+[FAIL]+[SKIP] 的条数对账 —— 两边来自同一个运行时，才叫自检。
-    用另一个正则数源码去校验，等于用一个可能错的量校验另一个量。
+    三条判据都要过：
+      1) sites == c_ok + c_fail + c_skip —— 否则说明有断言被条件吞了（写了没执行）
+      2) (n_ok,n_fail,n_skip) == (c_*)   —— 否则说明打印格式与计数约定脱节
+      3) [CHECK-SITES] 恰好出现一次      —— 出现多次 = 重复上报，不能采信
     """
-    n_ok = n_fail = n_skip = 0
-    sites = None
-    bad_skip = []
+    problems = []
+    # 第一步：把 [CHECK-SITES] 整行抠掉（顺序很重要，见上面的说明）
+    kept = []
+    site_lines = []
     for line in text.splitlines():
-        t = line.strip()
-        if t.startswith("[ OK ]"):
-            n_ok += 1
-        elif t.startswith("[FAIL]"):
-            n_fail += 1
-        elif t.startswith("[SKIP]"):
-            n_skip += 1
-            parts = t.split("]", 1)
-            tail = parts[1] if len(parts) > 1 else ""
-            if not tail.strip() or "：" not in tail or not tail.split("：", 1)[1].strip():
-                bad_skip.append(t)
-        elif t.startswith("[CHECK-SITES]"):
-            m = re.search(r"\[CHECK-SITES\]\s+(\d+)", t)
-            if m:
-                sites = int(m.group(1))
-    return n_ok, n_fail, n_skip, sites, bad_skip
+        if "[CHECK-SITES]" in line:
+            site_lines.append(line.strip())
+            continue
+        kept.append(line)
+    body = "\n".join(kept)
+
+    n_ok = len(OK_RE.findall(body))
+    n_fail = len(FAIL_RE.findall(body))
+    n_skip = len(SKIP_RE.findall(body))
+
+    # SKIP 必须带原因，格式 [SKIP] <组>：<原因>
+    bad_skip = []
+    for line in kept:
+        if SKIP_RE.search(line):
+            tail = line.split("[SKIP]", 1)[1]
+            if "：" not in tail or not tail.split("：", 1)[1].strip():
+                bad_skip.append(line.strip())
+
+    # 第二步：解析权威来源
+    sites = None
+    c_ok = c_fail = c_skip = 0
+    if not site_lines:
+        problems.append("没有打印 [CHECK-SITES]（测试没有接入运行时自检）")
+    elif len(site_lines) > 1:
+        problems.append("[CHECK-SITES] 打印了 %d 次（重复上报，无法采信）：%s"
+                        % (len(site_lines), " | ".join(site_lines[:3])))
+    else:
+        m = SITE_RE.search(site_lines[0])
+        if not m:
+            problems.append("[CHECK-SITES] 格式无法解析：%s" % site_lines[0])
+        else:
+            sites = int(m.group(1))
+            c_ok, c_fail, c_skip = int(m.group(2)), int(m.group(3)), int(m.group(4))
+
+    # 第三步：自洽性判据
+    if sites is not None:
+        if sites != c_ok + c_fail + c_skip:
+            problems.append("[CHECK-SITES]=%d 与自报 [OK]+[FAIL]+[SKIP]=%d 不符"
+                            "（有断言被条件吞了？）" % (sites, c_ok + c_fail + c_skip))
+        if (n_ok, n_fail, n_skip) != (c_ok, c_fail, c_skip):
+            problems.append("计数不自洽：[OK] 自数 %d vs 自报 %d / [FAIL] 自数 %d vs 自报 %d"
+                            " / [SKIP] 自数 %d vs 自报 %d"
+                            % (n_ok, c_ok, n_fail, c_fail, n_skip, c_skip))
+    for b in bad_skip:
+        problems.append("SKIP 没写原因：%s" % b)
+
+    return n_ok, n_fail, n_skip, sites, c_ok, c_fail, c_skip, problems
 
 
 def count_ok(text: str) -> int:
     return tally(text)[0]
+
+
+# ---------------------------------------------------------------------------
+# tally() 自测：五份人造文本，覆盖「正常 / 模板污染 / 条件吞断言 / 同行多标记 / 重复上报」
+#
+# 为什么要有它：tally 的解析逻辑一旦被改坏，症状是**汇总数字错但日志全绿**，
+# 人肉看不出来。所以把已知答案的输入钉成测试：任何人改 tally，
+# `python scripts/ci_cpp.py --self-test` 会立刻红。
+# ---------------------------------------------------------------------------
+TALLY_SELFTEST_CASES = [
+    ("A 正常（逐行）",
+     "[ OK ] a\n[ OK ] b\n[FAIL] c\n[SKIP] G 组：缺权重\n"
+     "[CHECK-SITES] 4  ([OK] 2 / [FAIL] 1 / [SKIP] 1)\n",
+     True, (2, 1, 1, 4)),
+
+    ("B 模板污染（CHECK-SITES 行里的 [SKIP] 不算）",
+     "[CHECK-SITES] 2  ([OK] 1 / [FAIL] 0 / [SKIP] 1)\n[ OK ] a\n",
+     False, (1, 0, 0, 2)),
+
+    ("C 条件吞断言（sites != a+b+c）",
+     "[ OK ] a\n[CHECK-SITES] 5  ([OK] 1 / [FAIL] 0 / [SKIP] 0)\n",
+     False, (1, 0, 0, 5)),
+
+    ("D 同一行三个标记（旧实现只会数到 1）",
+     "[ OK ] a  [ OK ] b  [FAIL] c\n[CHECK-SITES] 3  ([OK] 2 / [FAIL] 1 / [SKIP] 0)\n",
+     True, (2, 1, 0, 3)),
+
+    ("E CHECK-SITES 打印两次（重复上报）",
+     "[ OK ] a\n[CHECK-SITES] 1  ([OK] 1 / [FAIL] 0 / [SKIP] 0)\n"
+     "[CHECK-SITES] 1  ([OK] 1 / [FAIL] 0 / [SKIP] 0)\n",
+     # 重复上报时 sites 故意取 None：不能采信任何一个数，所以计数位是 None
+     False, (1, 0, 0, None)),
+]
+
+
+def run_selftest() -> int:
+    """`--self-test`：只跑 tally 自测，不编译任何东西。"""
+    bad = 0
+    say("[ci_cpp] tally() 自测：%d 组" % len(TALLY_SELFTEST_CASES))
+    for name, text, expect_pass, expect_counts in TALLY_SELFTEST_CASES:
+        n_ok, n_fail, n_skip, sites, c_ok, c_fail, c_skip, problems = tally(text)
+        got = (n_ok, n_fail, n_skip, sites)
+        ok_clean = (not problems)
+        good = (got == expect_counts) and (ok_clean == expect_pass)
+        if not good:
+            bad += 1
+        say("  [%s] %s" % (" OK " if good else "FAIL", name))
+        say("        计数 = %s（期望 %s）；problems = %s（期望%s）"
+            % (got, expect_counts, problems if problems else "无",
+               "为空" if expect_pass else "非空"))
+    if bad:
+        say("[ci_cpp] 自测失败：%d/%d 组" % (bad, len(TALLY_SELFTEST_CASES)))
+        return 1
+    say("[ci_cpp] 自测全部通过：%d/%d 组" % (len(TALLY_SELFTEST_CASES), len(TALLY_SELFTEST_CASES)))
+    return 0
 
 
 def main(argv=None) -> int:
@@ -257,6 +423,8 @@ def main(argv=None) -> int:
     ap.add_argument("--only", action="append", default=None, help="只跑指定测试（可多次）")
     ap.add_argument("--compiler", choices=["auto", "zig", "gcc"], default="auto")
     ap.add_argument("--target", choices=["host", "mingw"], default="host")
+    ap.add_argument("--self-test", action="store_true",
+                    help="只跑 tally() 解析自测（不编译任何东西）")
     ap.add_argument("--allow-missing", action="store_true",
                     help="找不到编译器时返回 0（默认返回 1：没有编译器就是闸门没生效）")
     args = ap.parse_args(argv)
@@ -266,6 +434,9 @@ def main(argv=None) -> int:
     except Exception:
         pass
     started = time.time()
+
+    if args.self_test:
+        return run_selftest()
 
     try:
         cc, prefix = find_compiler(args.compiler)
@@ -289,6 +460,7 @@ def main(argv=None) -> int:
     say("[ci_cpp] source   = %s" % shadow)
     say("[ci_cpp] build    = %s" % build_dir)
     say("[ci_cpp] python   = %s (%s)" % (sys.executable, sys.version.split()[0]))
+    note_compile_inputs(shadow)   # 编译失败时用它判断"是不是编到了半截快照"
 
     extra = X86_SIMD_FLAGS if target_is_x86(cc, prefix) else []
     say("[ci_cpp] 编译 %d 份测试（jobs=%d，flags=%s）"
@@ -332,18 +504,13 @@ def main(argv=None) -> int:
     for name in tests:
         test_args = [str(tiny), "1", "2", "3"] if name in NEEDS_MODEL else []
         nm, code, out, dt = run_one(build_dir, name, test_args)
-        n_ok, n_fail, n_skip, sites, bad_skip = tally(out)
+        n_ok, n_fail, n_skip, sites, c_ok, c_fail, c_skip, tally_problems = tally(out)
         total_ok += n_ok
         total_fail += n_fail
         total_skip += n_skip
-        # --- [CHECK-SITES] 自检：运行时自报的调用次数 vs 三态条数之和 ---
-        if sites is None:
-            audit_errors.append("%s 没有打印 [CHECK-SITES]" % nm)
-        elif sites != (n_ok + n_fail + n_skip):
-            audit_errors.append("%s 的 [CHECK-SITES]=%d 与 [OK]+[FAIL]+[SKIP]=%d 不符"
-                            % (nm, sites, n_ok + n_fail + n_skip))
-        for b in bad_skip:
-            audit_errors.append("%s 的 SKIP 没写原因：%s" % (nm, b))
+        # --- 自洽性：sites == a+b+c 且 自数 == 自报（见 tally 的三条判据）---
+        for p in tally_problems:
+            audit_errors.append("%s：%s" % (nm, p))
         # --- 判据：fail==0 且 skip==0（不是"没看到 FAIL 就算过"）---
         bad = (n_fail > 0) or (n_skip > 0)
         status = "PASS" if (code == 0 and not bad) else "FAIL(%d)" % code
@@ -448,6 +615,9 @@ def build_all(cc, prefix, shadow, out_dir: Path, tests, target, flags, say, labe
             if not ok:
                 ok_all = False
                 say(msg)
+                warn = snapshot_warning(shadow)
+                if warn:
+                    say(warn)
     return ok_all
 
 

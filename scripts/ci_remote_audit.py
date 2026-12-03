@@ -47,7 +47,7 @@ MANIFEST = [
     # ---- CI：回滚后是 4154 B / 110 行（4 个 job）
     (".github/workflows/ci.yml",                   5953, 135, "5 个 job（python/cpp/jni-hostcheck/cli/parity）"),
     # ---- 闸门脚本
-    ("scripts/ci_cpp.py",                         23505, 0, "C++ 闸门（三态汇总 + CHECK-SITES 自检）"),
+    ("scripts/ci_cpp.py",                         31562, 0, "C++ 闸门（三态汇总 + CHECK-SITES 三方对账 + tally 自测 5 组）"),
     ("scripts/ci_parity.py",                       9954, 222, "真实 0.5B numpy<->C++ 端到端"),
     ("scripts/ci_selftest.py",                     4680, 139, "闸门自检"),
     ("tests/test_kernel_parity.py",               15257, 319, "kernel 级对拍"),
