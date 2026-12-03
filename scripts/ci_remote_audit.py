@@ -68,7 +68,7 @@ MANIFEST = [
     ("core_engine/src/omni_hybrid.cpp",            8833, 0,   "标定独立临时缓冲"),
     # ---- 文档
     ("docs/parity.md",                             5607, 150, "精度口径（1.5e-02 已作废）"),
-    ("docs/incidents.md",                         12228, 0, "6 条真实事故（含 INC-005 判据错 / INC-006 信噪比）"),
+    ("docs/incidents.md",                         17952, 337, "8 条真实事故（INC-001..008，含三类假门谱系）"),
     ("docs/ci-gates.md",                           7705, 198, "闸门体系：6 原则 + 3 条测量纪律"),
     ("docs/perf/profile_decode.md",               23724, 418, "decode 剖析 + P1 两层结论（三方复现对照）"),
     # ---- 版本
@@ -376,8 +376,13 @@ def main(argv: list[str] | None = None) -> int:
     # "没验成"和"验失败"是两件事，混在一起会让人去查根本不存在的代码问题。
     ok_avail, why = backend.availability()
     if not ok_avail:
-        print("[%s] BLOCKED：%s" % (backend.name, why))
+        print("[BLOCKED] %s：%s" % (backend.name, why))
         print("   本后端本次未做任何内容核对 —— 这**不是**通过，也不是内容不一致。")
+        if backend.name == "gitcode" and "404" in why:
+            print("   两种可能，API 无法区分：")
+            print("     (a) owner 应为 jiang114（用户名的 GitCode 版本）")
+            print("     (b) GitCode 上尚未创建该镜像仓库")
+            print("   请用户提供正确坐标后重试 —— **不要**再去怀疑 token。")
         return 2
     try:
         head = backend.head(args.ref)
@@ -438,6 +443,14 @@ def main(argv: list[str] | None = None) -> int:
         print("   处理：设置 GH_TOKEN 提高限额，或稍后重跑。**不要**当成代码问题去查。")
     else:
         print("== 远端内容闸门：全部一致（%d 项）==" % len(MANIFEST))
+
+    if blocked:
+        print("")
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        print("!! [BLOCKED] 本次未完成，**不可当作通过**。")
+        print("!! 原因不是内容不一致，而是核对被打断（限流 / 鉴权 / 网络）。")
+        print("!! 处理：重跑一次。**不要**看到「未完成」就手工判定继续发版。")
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
 
     if args.json:
         with open(args.json, "w", encoding="utf-8", newline="\n") as f:
