@@ -425,6 +425,9 @@ def main(argv=None) -> int:
     ap.add_argument("--target", choices=["host", "mingw"], default="host")
     ap.add_argument("--self-test", action="store_true",
                     help="只跑 tally() 解析自测（不编译任何东西）")
+    ap.add_argument("--allow-missing-sites", action="store_true",
+                    help="允许测试未接入 [CHECK-SITES]：降级为警告并在汇总里点名，"
+                         "不改变退出码。默认关闭（未接入即失败）")
     ap.add_argument("--allow-missing", action="store_true",
                     help="找不到编译器时返回 0（默认返回 1：没有编译器就是闸门没生效）")
     args = ap.parse_args(argv)
@@ -501,6 +504,7 @@ def main(argv=None) -> int:
     failures = 0 if scalar_ok else 1
     total_ok = total_fail = total_skip = 0
     audit_errors = []
+    missing_sites = []   # 未接入 [CHECK-SITES] 的测试名（--allow-missing-sites 时降级）
     for name in tests:
         test_args = [str(tiny), "1", "2", "3"] if name in NEEDS_MODEL else []
         nm, code, out, dt = run_one(build_dir, name, test_args)
@@ -509,7 +513,13 @@ def main(argv=None) -> int:
         total_fail += n_fail
         total_skip += n_skip
         # --- 自洽性：sites == a+b+c 且 自数 == 自报（见 tally 的三条判据）---
+        # "没有打印 CHECK-SITES" 是唯一允许被 --allow-missing-sites 降级的一类；
+        # 其余问题（sites 与 a+b+c 不符、重复上报、自数≠自报、SKIP 没写原因）**永远**失败 ——
+        # 它们说明闸门内部不自洽，跟"有没有接入"是两件事。
         for p in tally_problems:
+            if p.startswith("没有打印 [CHECK-SITES]"):
+                missing_sites.append(nm)
+                continue
             audit_errors.append("%s：%s" % (nm, p))
         # --- 判据：fail==0 且 skip==0（不是"没看到 FAIL 就算过"）---
         bad = (n_fail > 0) or (n_skip > 0)
@@ -554,8 +564,9 @@ def main(argv=None) -> int:
     elapsed = time.time() - started
     say("")
     # --- 三态汇总：判据是 fail==0 且 skip==0 ---
-    say("[ci_cpp] 汇总：[OK] %d / [FAIL] %d / [SKIP] %d"
-        % (total_ok, total_fail, total_skip))
+    say("[ci_cpp] 汇总：[OK] %d / [FAIL] %d / [SKIP] %d%s"
+        % (total_ok, total_fail, total_skip,
+           ("  (缺站点: %s)" % ", ".join(missing_sites)) if missing_sites else ""))
     if total_skip > 0:
         say("")
         say("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
@@ -563,11 +574,22 @@ def main(argv=None) -> int:
         say("!! 每一条 SKIP 都必须写明原因，且后续要么修成真的断言，要么从闸门里移除。")
         say("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
         say("")
+    # --- 未接入 [CHECK-SITES] 的测试 ---
+    # 降级可以，静默不行：即使允许，也必须逐份点名 + 在汇总行里出现 + 末尾单独一行结论。
+    if missing_sites:
+        for nm in missing_sites:
+            say("[ci_cpp] 警告：%s 未接入 [CHECK-SITES] 自检（已按 --allow-missing-sites 降级）" % nm)
+        if not args.allow_missing_sites:
+            audit_errors.append("以下测试未接入 [CHECK-SITES] 自检：%s（加 --allow-missing-sites 可降级为警告）"
+                                % ", ".join(missing_sites))
     if audit_errors:
         say("[ci_cpp] 闸门自检失败（%d 条）：" % len(audit_errors))
         for e in audit_errors:
             say("          - %s" % e)
         failures += 1
+    if missing_sites:
+        say("[ci_cpp] 注意：本次有 %d 份测试未接入自检（%s），不能当作完整验证"
+            % (len(missing_sites), ", ".join(missing_sites)))
     if failures:
         say("[ci_cpp] 失败：%d/%d 份测试非零退出或有 FAIL/SKIP（总耗时 %.1fs）"
             % (failures, len(tests), elapsed))
