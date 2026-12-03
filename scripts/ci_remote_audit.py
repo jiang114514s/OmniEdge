@@ -72,7 +72,7 @@ MANIFEST = [
     ("docs/ci-gates.md",                           7705, 198, "闸门体系：6 原则 + 3 条测量纪律"),
     ("docs/perf/profile_decode.md",               23724, 418, "decode 剖析 + P1 两层结论（三方复现对照）"),
     # ---- 版本
-    ("VERSION",                                      13, 1,   "0.11.0-dev.5\n"),
+    ("VERSION",                                      13, 1,   "0.11.0-dev.6\n"),
 ]
 
 
