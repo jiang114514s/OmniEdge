@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -214,8 +215,40 @@ def run_one(build_dir: Path, name: str, test_args):
     return name, proc.returncode, body, dt
 
 
+def tally(text: str):
+    """解析一个测试二进制的三态计数与 [CHECK-SITES]。
+
+    判据是 fail == 0 且 skip == 0，不是"没看到 FAIL 就算过"。
+    SKIP 必须显式可见且带原因（格式 [SKIP] <组>：<原因>）。
+
+    [CHECK-SITES] 由测试自己在运行时累计打印，这里拿它与
+    [OK]+[FAIL]+[SKIP] 的条数对账 —— 两边来自同一个运行时，才叫自检。
+    用另一个正则数源码去校验，等于用一个可能错的量校验另一个量。
+    """
+    n_ok = n_fail = n_skip = 0
+    sites = None
+    bad_skip = []
+    for line in text.splitlines():
+        t = line.strip()
+        if t.startswith("[ OK ]"):
+            n_ok += 1
+        elif t.startswith("[FAIL]"):
+            n_fail += 1
+        elif t.startswith("[SKIP]"):
+            n_skip += 1
+            parts = t.split("]", 1)
+            tail = parts[1] if len(parts) > 1 else ""
+            if not tail.strip() or "：" not in tail or not tail.split("：", 1)[1].strip():
+                bad_skip.append(t)
+        elif t.startswith("[CHECK-SITES]"):
+            m = re.search(r"\[CHECK-SITES\]\s+(\d+)", t)
+            if m:
+                sites = int(m.group(1))
+    return n_ok, n_fail, n_skip, sites, bad_skip
+
+
 def count_ok(text: str) -> int:
-    return sum(1 for line in text.splitlines() if line.strip().startswith("[ OK ]"))
+    return tally(text)[0]
 
 
 def main(argv=None) -> int:
@@ -294,14 +327,34 @@ def main(argv=None) -> int:
         say("[ci_cpp] 模型   = %s (%d 字节)" % (tiny, tiny.stat().st_size))
 
     failures = 0 if scalar_ok else 1
-    total_ok = 0
+    total_ok = total_fail = total_skip = 0
+    audit_errors = []
     for name in tests:
         test_args = [str(tiny), "1", "2", "3"] if name in NEEDS_MODEL else []
         nm, code, out, dt = run_one(build_dir, name, test_args)
-        n_ok = count_ok(out)
+        n_ok, n_fail, n_skip, sites, bad_skip = tally(out)
         total_ok += n_ok
-        status = "PASS" if code == 0 else "FAIL(%d)" % code
-        say("[ci_cpp] %-24s 运行 %-8s [OK]x%d  %.2fs" % (nm, status, n_ok, dt))
+        total_fail += n_fail
+        total_skip += n_skip
+        # --- [CHECK-SITES] 自检：运行时自报的调用次数 vs 三态条数之和 ---
+        if sites is None:
+            audit_errors.append("%s 没有打印 [CHECK-SITES]" % nm)
+        elif sites != (n_ok + n_fail + n_skip):
+            audit_errors.append("%s 的 [CHECK-SITES]=%d 与 [OK]+[FAIL]+[SKIP]=%d 不符"
+                            % (nm, sites, n_ok + n_fail + n_skip))
+        for b in bad_skip:
+            audit_errors.append("%s 的 SKIP 没写原因：%s" % (nm, b))
+        # --- 判据：fail==0 且 skip==0（不是"没看到 FAIL 就算过"）---
+        bad = (n_fail > 0) or (n_skip > 0)
+        status = "PASS" if (code == 0 and not bad) else "FAIL(%d)" % code
+        say("[ci_cpp] %-24s 运行 %-8s [OK]x%d [FAIL]x%d [SKIP]x%d  %.2fs"
+            % (nm, status, n_ok, n_fail, n_skip, dt))
+        if bad and code == 0:
+            failures += 1
+            say("-------- %s 有 [FAIL]/[SKIP]（退出码却是 0，说明测试自己没把失败变成非零退出）--------" % nm)
+            say(out.strip()[-6000:])
+            say("------------------------")
+            continue
         if code != 0:
             failures += 1
             say("-------- %s 输出 --------" % nm)
@@ -333,10 +386,26 @@ def main(argv=None) -> int:
 
     elapsed = time.time() - started
     say("")
+    # --- 三态汇总：判据是 fail==0 且 skip==0 ---
+    say("[ci_cpp] 汇总：[OK] %d / [FAIL] %d / [SKIP] %d"
+        % (total_ok, total_fail, total_skip))
+    if total_skip > 0:
+        say("")
+        say("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        say("!! 警告：[SKIP] 共 %d 条 —— 闸门不完整，本次**不能**当作通过。" % total_skip)
+        say("!! 每一条 SKIP 都必须写明原因，且后续要么修成真的断言，要么从闸门里移除。")
+        say("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        say("")
+    if audit_errors:
+        say("[ci_cpp] 闸门自检失败（%d 条）：" % len(audit_errors))
+        for e in audit_errors:
+            say("          - %s" % e)
+        failures += 1
     if failures:
-        say("[ci_cpp] 失败：%d/%d 份测试非零退出（总耗时 %.1fs）" % (failures, len(tests), elapsed))
+        say("[ci_cpp] 失败：%d/%d 份测试非零退出或有 FAIL/SKIP（总耗时 %.1fs）"
+            % (failures, len(tests), elapsed))
         return 1
-    say("[ci_cpp] 全部通过：%d/%d 份测试，断言 [OK] 共 %d 条，总耗时 %.1fs"
+    say("[ci_cpp] 全部通过：%d/%d 份测试，[OK] 共 %d 条，[SKIP] 0 条，总耗时 %.1fs"
         % (len(tests), len(tests), total_ok, elapsed))
 
     # 最后跑一次跨语言 parity（真实模型）：这是唯一能抓住"数值近似写错但单元测试看不出来"的闸门。

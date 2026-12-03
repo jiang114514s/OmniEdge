@@ -18,12 +18,28 @@
 
 namespace {
 
-int g_fail = 0;
+int g_ok = 0, g_fail = 0, g_skip = 0, g_sites = 0;
 
-void check(bool cond, const char* what) {
-    std::printf("  [%s] %s\n", cond ? " OK " : "FAIL", what);
-    std::fflush(stdout);          // 卡住时也要能看到走到了哪一步（CI 日志同理）
-    if (!cond) ++g_fail;
+// 记录型断言：计数在运行时累计，退出时打印 [CHECK-SITES]，ci_cpp 据此与
+// [OK]+[FAIL]+[SKIP] 对账（两边同源才算自检）。
+// 没有 [OK] 的 PASS 不算 PASS —— 这是 v0.11.1 闸门整改的第一条。
+void check(bool cond, const char* what, const char* detail = nullptr) {
+    ++g_sites;
+    if (cond) {
+        ++g_ok;
+        std::printf("  [ OK ] %s\n", what);
+    } else {
+        ++g_fail;
+        std::printf("  [FAIL] %s%s%s\n", what, detail ? "  " : "", detail ? detail : "");
+    }
+    std::fflush(stdout);
+}
+
+void skip_check(const char* what, const char* why) {
+    ++g_sites;
+    ++g_skip;
+    std::printf("  [SKIP] %s：%s\n", what, why);
+    std::fflush(stdout);
 }
 
 bool close_enough(float a, float b, float tol) { return std::fabs(a - b) <= tol; }
@@ -205,7 +221,15 @@ int main() {
               "Arena 对齐分配");
     }
 
-    std::printf("\n%s（%d 个失败）\n", g_fail == 0 ? "全部通过" : "存在失败", g_fail);
+    std::printf("\n[CHECK-SITES] %d  ([OK] %d / [FAIL] %d / [SKIP] %d)\n",
+                g_sites, g_ok, g_fail, g_skip);
+    if (g_skip > 0) {
+        std::printf("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+                    "!! 警告：本次有 %d 条 SKIP —— 闸门不完整，不能当作通过。        !!\n"
+                    "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n", g_skip);
+    }
+    std::printf("\n%s（%d 个失败，%d 条跳过）\n",
+                g_fail == 0 && g_skip == 0 ? "全部通过" : "存在失败或跳过", g_fail, g_skip);
     std::fflush(stdout);
-    return g_fail == 0 ? 0 : 1;
+    return (g_fail == 0 && g_skip == 0) ? 0 : 1;
 }

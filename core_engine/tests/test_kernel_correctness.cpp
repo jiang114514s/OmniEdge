@@ -27,12 +27,29 @@
 
 namespace {
 
-int g_fail = 0;
+int g_ok = 0, g_fail = 0, g_skip = 0, g_sites = 0;
 
-void check(bool cond, const char* what) {
-    std::printf("  [%s] %s\n", cond ? " OK " : "FAIL", what);
+// 记录型断言：三条计数在运行时累计，退出时打印 [CHECK-SITES]。
+// ci_cpp 拿 [CHECK-SITES] 与 [OK]+[FAIL]+[SKIP] 的条数对账 —— 两边来自同一个运行时，
+// 才叫自检。（用另一个脚本正则数源码，等于用一个可能错的量校验另一个量。）
+void check(bool cond, const char* what, const char* detail = nullptr) {
+    ++g_sites;
+    if (cond) {
+        ++g_ok;
+        std::printf("  [ OK ] %s\n", what);
+    } else {
+        ++g_fail;
+        std::printf("  [FAIL] %s%s%s\n", what, detail ? "  " : "", detail ? detail : "");
+    }
     std::fflush(stdout);
-    if (!cond) ++g_fail;
+}
+
+// 显式跳过：必须可见 + 带原因。SKIP 不是 PASS，ci_cpp 里 c != 0 就算红。
+void skip_check(const char* what, const char* why) {
+    ++g_sites;
+    ++g_skip;
+    std::printf("  [SKIP] %s：%s\n", what, why);
+    std::fflush(stdout);
 }
 
 // 确定性伪随机（不用 <random>，保证各平台/各标准库产生同一串数）
@@ -422,7 +439,12 @@ int main() {
         };
         bool topk_ok = true;
         bool row_ok = true;
+        bool val_ok = true;
+        double worst_val_rel = 0.0;
+        double worst_row_rel = 0.0;
         for (const Shape& sh : shapes) {
+            topk_ok = true;
+            val_ok = true;
             const int64_t nb = sh.cols / omni::kQK;
             const size_t nmul = static_cast<size_t>(sh.rows * sh.cols);
             std::vector<uint8_t> wbuf;
@@ -486,10 +508,28 @@ int main() {
                         break;
                     }
                 }
+                // **值的校验**：只对下标是不够的 —— 内核若把值整体乘 2 而排序不变，
+                // 下标判据照样绿。这里把 tv[i] 与"全量 logits 在同一下标处的值"比相对误差。
+                // （这正是上一版 G 组的洞：校验了下标 ≠ 校验了值。）
+                for (int i = 0; i < 5; ++i) {
+                    const int32_t idx = ti[i];
+                    if (idx < 0 || idx >= sh.rows) { val_ok = false; break; }
+                    const double ref = double(full[static_cast<size_t>(idx)]);
+                    const double got = double(tv[i]);
+                    const double rel = std::fabs(got - ref) / (1e-6 + std::fabs(ref));
+                    if (rel > 1e-5) {
+                        val_ok = false;
+                        worst_val_rel = std::fmax(worst_val_rel, rel);
+                        std::printf("     %s chunk=%d top%d 值 %.6f != 全量 %.6f（相对误差 %.3e）\n",
+                                    sh.name, chunk, i, got, ref, rel);
+                        break;
+                    }
+                }
                 // 顺带校验"整行写回"与逐行一致（1e-5 量级）
                 for (int64_t r = 0; r < sh.rows; ++r) {
                     const double d = std::fabs(double(mat[static_cast<size_t>(r)]) - double(full[static_cast<size_t>(r)]));
                     const double rel = d / (1e-6 + std::fabs(double(full[static_cast<size_t>(r)])));
+                    worst_row_rel = std::fmax(worst_row_rel, rel);
                     if (rel > 1e-5) {
                         row_ok = false;
                         std::printf("     %s chunk=%d 行 %lld 写回值相对误差 %.3e\n", sh.name, chunk,
@@ -498,12 +538,30 @@ int main() {
                     }
                 }
             }
+            // 每个形状一条：文案里带形状名 —— 哪一组没跑、哪一组挂了，一眼可见。
+            char buf[224];
+            std::snprintf(buf, sizeof(buf), "%s chunk∈{1,7,256,2048,4999} top-5 下标全部命中", sh.name);
+            check(topk_ok, "matmul_topk 下标 == 全量（该形状）", buf);
+            std::snprintf(buf, sizeof(buf), "%s tv 与全量同下标值相对误差 <= 1e-5（实测最差 %.3e）",
+                          sh.name, worst_val_rel);
+            check(val_ok, "matmul_topk 的值 == 全量（该形状）", buf);
         }
-        check(topk_ok, "matmul_topk 的 top-5 下标 == 全量 logits 的 top-5（4 种 dtype/形状 × 5 种 chunk）");
-        check(row_ok, "matmul_topk 顺带写回的整行 == 逐行点积（1e-5，只差归约顺序）");
+        {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "整行写回相对误差上界 1e-5，实测最差 %.3e", worst_row_rel);
+            check(row_ok, "matmul_topk 写回的整行 == 逐行点积（全部形状）", buf);
+        }
     }
 
-    std::printf("\n%s（%d 个失败）\n", g_fail == 0 ? "全部通过" : "存在失败", g_fail);
+    std::printf("\n[CHECK-SITES] %d  ([OK] %d / [FAIL] %d / [SKIP] %d)\n",
+                g_sites, g_ok, g_fail, g_skip);
+    if (g_skip > 0) {
+        std::printf("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+                    "!! 警告：本次有 %d 条 SKIP —— 闸门不完整，不能当作通过。        !!\n"
+                    "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n", g_skip);
+    }
+    std::printf("\n%s（%d 个失败，%d 条跳过）\n",
+                g_fail == 0 && g_skip == 0 ? "全部通过" : "存在失败或跳过", g_fail, g_skip);
     std::fflush(stdout);
-    return g_fail == 0 ? 0 : 1;
+    return (g_fail == 0 && g_skip == 0) ? 0 : 1;
 }

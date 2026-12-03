@@ -133,11 +133,7 @@ def test_q4_roundtrip_and_error_bound():
         w = (rng.standard_normal(4096) * scale).astype(np.float32)
         buf = C.quantize_q4_0(w)
         back = IO.dequant_q4_0(buf, w.size)
-        # Q4_0 是"非对称"的：q 在 [-8, 7]，d = -amax/8。
-        # 因此最负的那个元素会被裁到 q=7，误差最大可达 |d| = amax/8（不是 d/2）。
-        # 这是 llama.cpp 的既有语义，我们完全兼容 —— 测试要按真实语义写，
-        # 别按教科书写。
-        # scale 本身存成 fp16，会引入约 0.05% 的相对误差，上界放到 1%
+        # Q4_0 是"非对称"的：q 在 [-8, 7]，d = -amax/8。 因此最负的那个元素会被裁到 q=7，误差最大可达 |d| = amax/8（不是 d/2）。 这是 llama.cpp 的既有语义，我们完全兼容 —— 测试要按真实语义写， 别按教科书写。 scale 本身存成 fp16，会引入约 0.05% 的相对误差，上界放到 1%
         bound = np.abs(w).max() / 8.0 * 1.01 + 1e-9
         err = np.abs(back - w).max()
         assert err <= bound, "scale=%g 误差 %.3e 超过上界 %.3e" % (scale, err, bound)
@@ -344,9 +340,7 @@ def test_paged_kv_equals_dense_reference():
             exp = store[layer][pos]
             assert np.allclose(got[0], exp[0]) and np.allclose(got[1], exp[1])
 
-    # 注意口径：C++ 的 KvCache 页池是**按层共享**的，
-    # pages_peak() 统计整个池子；
-    # 这里的 Python 镜像是"每层一个字典"，所以峰值按单层算（ceil(700/128) = 6）。
+    # 注意口径：C++ 的 KvCache 页池是**按层共享**的， pages_peak() 统计整个池子； 这里的 Python 镜像是"每层一个字典"，所以峰值按单层算（ceil(700/128) = 6）。
     assert paged.peak == (700 + 127) // 128, "页数应按 128 token/页增长，实际 %d" % paged.peak
     # 700 落在第 5 页（640..767），那页存在；900 所在的第 7 页从没写过 -> None
     assert paged.read(0, 900) is None, "未分配页的读取必须返回 None（对应 C++ 的 nullptr）"
@@ -473,11 +467,7 @@ def test_cpp_parity_if_binary_present():
         w, meta = IO.load_omniex(str(p))
         ref = omni_ref.forward(IO.as_2d(w, meta), meta, [1, 2, 3])
         diff = float(np.abs(cpp - ref).max())
-        # 口径：x86 构建 INT_DOT 默认**关**（omni_ops.cpp:int_dot_enabled），
-        # AVX2 构建与标量构建的差不是"整数点积"，
-        # 而是逐 block 累加顺序
-        # （8 行批 kernel + 纵向归约）。实测 tiny 1e-06 量级，
-        # 真实 0.5B 约 1e-04。
+        # 口径：x86 构建 INT_DOT 默认**关**（omni_ops.cpp:int_dot_enabled）， AVX2 构建与标量构建的差不是"整数点积"， 而是逐 block 累加顺序 （8 行批 kernel + 纵向归约）。实测 tiny 1e-06 量级， 真实 0.5B 约 1e-04。
         print("    C++ vs numpy: max |diff| = %.3e（%s，avx2 构建）" % (diff, exe.name))
         scalar = exe.parent / "scalar" / exe.name
         if scalar.exists():
@@ -513,12 +503,7 @@ def _kernel_parity_cases():
 
 
 # ---------------------------------------------------------------------------
-# 7. 真实模型上的跨语言 parity（numpy <-> C++，端到端 logits）
-#
-# 这条是 v0.11 的痛点换来的：swiglu 的向量化 exp 常数写反，
-# exp(x) 恒等于 exp(x)+1，
-# 而当时所有单测都是绿的 —— 因为迷你模型的 logits 对 silu 误差不敏感。
-# 所以这里用**真实 0.5B**，并且**硬断言 top-5 的具体下标**（只比 max|diff| 抓不到改判）。
+# 7. 真实模型上的跨语言 parity（numpy <-> C++，端到端 logits） 这条是 v0.11 的痛点换来的：swiglu 的向量化 exp 常数写反， exp(x) 恒等于 exp(x)+1， 而当时所有单测都是绿的 —— 因为迷你模型的 logits 对 silu 误差不敏感。 所以这里用**真实 0.5B**，并且**硬断言 top-5 的具体下标**（只比 max|diff| 抓不到改判）。
 # ---------------------------------------------------------------------------
 @case
 def test_real_model_parity_numpy_vs_cpp():
@@ -569,9 +554,7 @@ def test_real_model_parity_numpy_vs_cpp():
         diff = float(np.max(np.abs(np.array(cpp) - ref)))
         top5 = mod.topk(cpp, 5)
         print("    tokens=%s max|diff|=%.3e top5=%s（期望 %s）" % (tokens, diff, top5, expect))
-        # 判据 1e-4：AVX2 构建与 numpy 的差来自累加顺序（实测 1.2e-5~4.9e-5），
-        # 标量构建是 7.9e-5~1.2e-4；swiglu 写错那次是 6.03，
-        # 两者差 4 个数量级。
+        # 判据 1e-4：AVX2 构建与 numpy 的差来自累加顺序（实测 1.2e-5~4.9e-5）， 标量构建是 7.9e-5~1.2e-4；swiglu 写错那次是 6.03， 两者差 4 个数量级。
         if diff > 1e-4:
             bad.append("tokens=%s max|diff|=%.3e > 1e-4（累加顺序噪声在 5e-5 以内）" % (tokens, diff))
         if top5 != expect:
