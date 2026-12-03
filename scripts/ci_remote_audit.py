@@ -68,7 +68,7 @@ MANIFEST = [
     ("core_engine/src/omni_hybrid.cpp",            8833, 0,   "标定独立临时缓冲"),
     # ---- 文档
     ("docs/parity.md",                             5607, 150, "精度口径（1.5e-02 已作废）"),
-    ("docs/incidents.md",                         17952, 337, "8 条真实事故（INC-001..008，含三类假门谱系）"),
+    ("docs/incidents.md",                         17952, 470, "8 条真实事故（INC-001..008，含三类假门谱系）"),
     ("docs/ci-gates.md",                           7705, 198, "闸门体系：6 原则 + 3 条测量纪律"),
     ("docs/perf/profile_decode.md",               23724, 418, "decode 剖析 + P1 两层结论（三方复现对照）"),
     # ---- 版本
