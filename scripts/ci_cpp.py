@@ -62,7 +62,20 @@ TESTS = ["test_ops", "test_hybrid", "test_kernel_correctness", "test_exp_accurac
 # 工具：omni_cli 不是"测试"，但它是跨语言 parity（scripts/ci_parity.py）要用的二进制，
 # 顺手在这里编出来，免得 parity 闸门去用几小时前别人编的旧 exe。
 TOOLS = ["omni_cli"]
+
+# bench 类：默认**不进** TESTS，走 --bench 独立入口。
+# 为什么分开（不是懒）：
+#   1) bench 测性能，标量构建下的 bench 数字没有意义 —— 两遍编译纯属浪费；
+#   2) bench 的噪声会让它频繁假红，不适合卡每次提交；
+#   3) 但 bench 必须能被审计（[CHECK-SITES] + [BFORCE] + 校验顺序），
+#      所以它走同一套 run_one/tally/audit_bench，只是入口和编译次数不同。
+# 判定不靠这张名单：`is_bench()` 还会看输出里有没有 [BENCH]/[BFORCE]。
+# 名单只是"默认要跑哪些"的提示，不是"什么算 bench"的判据（见 docs/ci-gates.md）。
+BENCH = ["bench_p1"]
+
 NEEDS_MODEL = {"test_forward", "test_prefill_parity"}
+# bench 的模型路径一律显式来自命令行（bench_xxx [MODEL.omniex] [rounds]），闸门不猜。
+# 所以 NEEDS_MODEL 对 bench 恒返回 False —— 这里不需要、也不应该加 bench 名字。
 
 # 与 CMakeLists.txt 的编译选项保持一致。-ffp-contract=off 是数值语义的硬要求，别动。
 # 注意 -Wall -Wextra 只报不阻断（不加 -Werror）：本仓有历史遗留告警，加 -Werror 会让
@@ -539,6 +552,9 @@ def main(argv=None) -> int:
     ap.add_argument("--target", choices=["host", "mingw"], default="host")
     ap.add_argument("--self-test", action="store_true",
                     help="只跑 tally() 解析自测（不编译任何东西）")
+    ap.add_argument("--bench", nargs="?", const="__all__", default=None, metavar="NAME",
+                    help="只跑 bench 类程序（只编 base、只跑一遍）："
+                         "--bench 跑全部，--bench bench_p1 跑一份")
     ap.add_argument("--allow-missing-sites", action="store_true",
                     help="允许测试未接入 [CHECK-SITES]：降级为警告并在汇总里点名，"
                          "不改变退出码。默认关闭（未接入即失败）")
@@ -567,8 +583,18 @@ def main(argv=None) -> int:
     build_dir = shadow / "build" / "ci_cpp"
     build_dir.mkdir(parents=True, exist_ok=True)
 
-    tests = args.only or TESTS
-    unknown = [t for t in tests if t not in TESTS + TOOLS]
+    # bench 走独立入口：只编 base、只跑一遍。
+    # 为什么不并进 TESTS：
+    #   1) bench 测的是性能，"标量构建下的 bench 数字"没有任何意义（我们从不发布标量版本），
+    #      两遍编译纯属浪费 —— 实测 bench_p1 的 43.9s 里有 38.7s 是编译；
+    #   2) bench 的用途是发现内核级回归，不适合卡每次提交（噪声会让它频繁假红）。
+    bench_mode = args.bench is not None
+    selector = list(TESTS) + list(BENCH)
+    if bench_mode:
+        tests = list(BENCH) if args.bench == "__all__" else [args.bench]
+    else:
+        tests = args.only or TESTS
+    unknown = [t for t in tests if t not in selector + TOOLS]
     if unknown:
         say("[ci_cpp] 未知测试: %s（可选：%s）" % (", ".join(unknown), ", ".join(TESTS)))
         return 2
@@ -600,7 +626,9 @@ def main(argv=None) -> int:
     #    标量构建跑出来的 logits 与 AVX2 构建逐位/近似一致，才说明两条路径语义相同。
     scalar_dir = build_dir / "scalar"
     scalar_ok = True
-    if extra:
+    if bench_mode:
+        say("[ci_cpp] bench 模式：跳过标量基线编译（标量构建下的 bench 数字没有意义）")
+    elif extra:
         scalar_dir.mkdir(parents=True, exist_ok=True)
         say("[ci_cpp] 第二步：标量基线编译（-mno-avx2 -mno-fma -mno-avx，输出到 scalar/）")
         # 标量基线也编一份 omni_cli：诊断"AVX2 构建 vs 标量构建差多少"要用同源同参数的二进制，

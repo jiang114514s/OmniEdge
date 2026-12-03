@@ -47,7 +47,7 @@ MANIFEST = [
     # ---- CI：回滚后是 4154 B / 110 行（4 个 job）
     (".github/workflows/ci.yml",                   5953, 135, "5 个 job（python/cpp/jni-hostcheck/cli/parity）"),
     # ---- 闸门脚本
-    ("scripts/ci_cpp.py",                         38806, 0, "C++ 闸门（三方对账 + bench 审计 + 9 组自测）"),
+    ("scripts/ci_cpp.py",                         41241, 826, "C++ 闸门（三方对账 + bench 审计 + --bench 入口）"),
     ("scripts/ci_parity.py",                       9954, 222, "真实 0.5B numpy<->C++ 端到端"),
     ("scripts/ci_selftest.py",                     4680, 139, "闸门自检"),
     ("tests/test_kernel_parity.py",               15257, 319, "kernel 级对拍"),
@@ -69,8 +69,8 @@ MANIFEST = [
     # ---- 文档
     ("docs/parity.md",                             5607, 150, "精度口径（1.5e-02 已作废）"),
     ("docs/incidents.md",                         12228, 0, "6 条真实事故（含 INC-005 判据错 / INC-006 信噪比）"),
-    ("docs/ci-gates.md",                           7705, 153, "闸门体系：6 原则 + 3 条测量纪律"),
-    ("docs/perf/profile_decode.md",               22353, 302, "decode 剖析 + P1 批量 GEMV 结论"),
+    ("docs/ci-gates.md",                           7705, 198, "闸门体系：6 原则 + 3 条测量纪律"),
+    ("docs/perf/profile_decode.md",               23724, 418, "decode 剖析 + P1 两层结论（三方复现对照）"),
     # ---- 版本
     ("VERSION",                                      13, 1,   "0.11.0-dev.5\n"),
 ]
