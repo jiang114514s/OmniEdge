@@ -28,6 +28,13 @@ C++ 闸门：编译并运行 core_engine 的全部测试，任一非零退出即
 
 产物目录：build/ci_cpp/（被 .gitignore 里的 build/ 覆盖）。仓库路径含非 ASCII 时
 它会落在影子目录（%TEMP%\omni_ci_cpp\omni\build\ci_cpp），因为 zig 连 cwd 都要求 ASCII。
+
+降级开关的规则（v0.11.1 定为正式规则，以后加任何 allow-* 都按它判断）：
+  降级开关只能放宽「未接入」，不能放宽「不一致」。
+  前者是进度问题（新测试还没接 CHECK-SITES，可以等），后者是正确性问题（两套计数打架，不可等）。
+  具体到本脚本：--allow-missing-sites 只降级「没有打印 [CHECK-SITES]」这一句；
+  sites != a+b+c（断言被条件吞了）、[CHECK-SITES] 重复上报、自数 != 自报、SKIP 没写原因，
+  这四类永远判失败，不受任何开关影响。
 """
 
 from __future__ import annotations
@@ -362,6 +369,67 @@ def count_ok(text: str) -> int:
     return tally(text)[0]
 
 
+# --- bench 类程序的额外约定（v0.11.1）---------------------------------------
+#
+# 为什么 bench 比 test 更需要闸门：test_* 的语义是"验证"，失败了会红；
+# bench 的语义是"测量"，出了问题不会红，只会给出一个**看起来精致但测错对象**的数
+# （典型例子：batch 路径退化成逐 token 循环，tok/s 照样好看，但测的不是批处理）。
+# 所以对 bench 额外要求两件事：
+#   1) 至少一条**正确性断言**，且必须在计时循环**开始之前**执行 ——
+#      顺序必须是 校验 -> 报告参数 -> 计时。先计时再"顺带验一下"不算。
+#   2) 必须自报一行机器可解析的参数：
+#         [BFORCE] rounds=N warmup=N min=X median=Y
+#      ci_cpp 不判断语义（那需要人 review），只做一件机械的事：这一行必须存在，否则红。
+#      这样"那个 tok/s 是怎么来的"永远可审计。
+BFORCE_RE = re.compile(
+    r"\[BFORCE\]\s+rounds=(\d+)\s+warmup=(\d+)\s+min=([0-9.eE+-]+)\s+median=([0-9.eE+-]+)")
+
+# 带这三样标记的测试被视为 bench 类，走上面的额外校验。
+BENCH_MARKERS = ("[BFORCE]", "[BENCH]")
+
+
+def is_bench(name: str, text: str) -> bool:
+    """bench 类判定：名字带 bench/perf，或输出里出现 [BENCH]/[BFORCE] 标记。"""
+    if "bench" in name or "perf" in name:
+        return True
+    return any(m in text for m in BENCH_MARKERS)
+
+
+def audit_bench(name: str, text: str):
+    """bench 类测试的两条硬要求，返回 problem 列表（空 = 通过）。
+
+    只做机械判定：
+      * [BFORCE] 行存在且只出现一次，四个字段都能解析；
+      * 第一条 [ OK ] / [FAIL] 出现在 [BFORCE] 之前（= 校验先于计时）。
+    语义等价性（"这条断言是不是真在验正确性"）无法静态判断，交给 review ——
+    但**顺序**和**可审计的参数行**是机械的，必须自动卡住。
+    """
+    problems = []
+    lines = [ln.strip() for ln in text.splitlines()]
+    force_idx = [i for i, ln in enumerate(lines) if "[BFORCE]" in ln]
+    if not force_idx:
+        problems.append("bench 类测试缺少 [BFORCE] rounds/warmup/min/median 行（口径不可审计）")
+    elif len(force_idx) > 1:
+        problems.append("[BFORCE] 打印了 %d 次（无法判断哪一次是最终口径）" % len(force_idx))
+    else:
+        if not BFORCE_RE.search(lines[force_idx[0]]):
+            problems.append("[BFORCE] 行格式无法解析：%s" % lines[force_idx[0]][:120])
+    # 校验必须先于计时：第一条三态标记要比 [BFORCE] 早
+    first_check = None
+    for i, ln in enumerate(lines):
+        if OK_RE.search(ln) or FAIL_RE.search(ln) or SKIP_RE.search(ln):
+            if "[CHECK-SITES]" in ln:
+                continue
+            first_check = i
+            break
+    if force_idx and first_check is not None and first_check > force_idx[0]:
+        problems.append("bench 先报告了计时参数（第 %d 行）才做校验（第 %d 行）——"
+                        "顺序必须是 校验 -> 报告参数 -> 计时" % (force_idx[0] + 1, first_check + 1))
+    elif force_idx and first_check is None:
+        problems.append("bench 没有任何正确性断言（先给出漂亮数字再验，不算闸门）")
+    return problems
+
+
 # ---------------------------------------------------------------------------
 # tally() 自测：五份人造文本，覆盖「正常 / 模板污染 / 条件吞断言 / 同行多标记 / 重复上报」
 #
@@ -395,8 +463,38 @@ TALLY_SELFTEST_CASES = [
 ]
 
 
+BENCH_SELFTEST_CASES = [
+    ("F bench 正常（校验 -> 参数 -> 计时）",
+     "test_bench_x",
+     "[ OK ] batch 输出 == 逐 token 输出（1e-5）\n"
+     "[BFORCE] rounds=8 warmup=2 min=1.23 median=1.45\n"
+     "[ OK ] 计时完成\n"
+     "[CHECK-SITES] 2  ([OK] 2 / [FAIL] 0 / [SKIP] 0)\n",
+     True),
+
+    ("G bench 缺 [BFORCE] 行（口径不可审计）",
+     "test_bench_x",
+     "[ OK ] batch 输出 == 逐 token 输出\n"
+     "[CHECK-SITES] 1  ([OK] 1 / [FAIL] 0 / [SKIP] 0)\n",
+     False),
+
+    ("H bench 先计时后校验（顺序错）",
+     "test_bench_x",
+     "[BFORCE] rounds=8 warmup=2 min=1.23 median=1.45\n"
+     "[ OK ] batch 输出 == 逐 token 输出\n"
+     "[CHECK-SITES] 1  ([OK] 1 / [FAIL] 0 / [SKIP] 0)\n",
+     False),
+
+    ("I bench 一条正确性断言都没有",
+     "test_bench_x",
+     "[BFORCE] rounds=8 warmup=2 min=1.23 median=1.45\n"
+     "[CHECK-SITES] 0  ([OK] 0 / [FAIL] 0 / [SKIP] 0)\n",
+     False),
+]
+
+
 def run_selftest() -> int:
-    """`--self-test`：只跑 tally 自测，不编译任何东西。"""
+    """`--self-test`：只跑 tally 与 bench 审计的自测，不编译任何东西。"""
     bad = 0
     say("[ci_cpp] tally() 自测：%d 组" % len(TALLY_SELFTEST_CASES))
     for name, text, expect_pass, expect_counts in TALLY_SELFTEST_CASES:
@@ -410,10 +508,22 @@ def run_selftest() -> int:
         say("        计数 = %s（期望 %s）；problems = %s（期望%s）"
             % (got, expect_counts, problems if problems else "无",
                "为空" if expect_pass else "非空"))
+    say("")
+    say("[ci_cpp] bench 审计自测：%d 组" % len(BENCH_SELFTEST_CASES))
+    for name, tname, text, expect_pass in BENCH_SELFTEST_CASES:
+        probs = audit_bench(tname, text)
+        got_pass = (not probs)
+        good = (got_pass == expect_pass)
+        if not good:
+            bad += 1
+        say("  [%s] %s" % (" OK " if good else "FAIL", name))
+        say("        problems = %s（期望%s）"
+            % (probs if probs else "无", "为空" if expect_pass else "非空"))
+    total = len(TALLY_SELFTEST_CASES) + len(BENCH_SELFTEST_CASES)
     if bad:
-        say("[ci_cpp] 自测失败：%d/%d 组" % (bad, len(TALLY_SELFTEST_CASES)))
+        say("[ci_cpp] 自测失败：%d/%d 组" % (bad, total))
         return 1
-    say("[ci_cpp] 自测全部通过：%d/%d 组" % (len(TALLY_SELFTEST_CASES), len(TALLY_SELFTEST_CASES)))
+    say("[ci_cpp] 自测全部通过：%d/%d 组" % (total, total))
     return 0
 
 
@@ -513,6 +623,10 @@ def main(argv=None) -> int:
         total_fail += n_fail
         total_skip += n_skip
         # --- 自洽性：sites == a+b+c 且 自数 == 自报（见 tally 的三条判据）---
+        # bench 类测试的额外两条（校验先于计时 / [BFORCE] 行必须存在）
+        if is_bench(nm, out):
+            for p in audit_bench(nm, out):
+                audit_errors.append("%s：%s" % (nm, p))
         # "没有打印 CHECK-SITES" 是唯一允许被 --allow-missing-sites 降级的一类；
         # 其余问题（sites 与 a+b+c 不符、重复上报、自数≠自报、SKIP 没写原因）**永远**失败 ——
         # 它们说明闸门内部不自洽，跟"有没有接入"是两件事。
