@@ -1,0 +1,19 @@
+# perf_probe  arch=x86+AVX2  reps=20 (min-of-N)  int_dot_default=0
+# shapes: hidden=896 ffn=4864 vocab=151936 layers=24 q_heads=14 kv_heads=2 head_dim=64
+# 计时 = std::chrono::steady_clock；每个 case 先跑一遍预热再计 min
+  [q4_0 896x896] single=0.117 ms  matmul=0.138 ms  int4row=0.188 ms
+  [q4_0 128x896] single=0.018 ms  matmul=0.023 ms  int4row=0.017 ms
+  [q4_0 896x896] single=0.118 ms  matmul=0.128 ms  int4row=0.142 ms
+  [q4_0 4864x896] single=0.784 ms  matmul=1.091 ms  int4row=0.648 ms
+  [q4_0 896x4864] single=0.646 ms  matmul=0.759 ms  int4row=0.780 ms
+  [q4_0 151936x896] single=28.938 ms  matmul=44.899 ms  int4row=33.452 ms
+  [lm_head 151936x896] q8 逐行=37.915 ms  q4 逐行=26.493 ms  比值=1.43  (字节比=1.89)
+  [fp32 896x896] dot_f32 逐行 = 0.122 ms
+  [fp32 128x896] dot_f32 逐行 = 0.013 ms
+  [fp32 896x896] dot_f32 逐行 = 0.123 ms
+  [fp32 4864x896] dot_f32 逐行 = 1.648 ms
+  [fp32 896x4864] dot_f32 逐行 = 1.691 ms
+  [fp32 8192x896] dot_f32 逐行 = 4.023 ms
+
+# 说明：本机是共享机器，绝对值会漂 10~40%，表里是 min-of-20；
+#       跨配置比较必须在同一轮里交替测，不要拿不同时段的两次跑比。

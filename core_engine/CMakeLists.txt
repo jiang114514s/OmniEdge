@@ -72,6 +72,19 @@ if(OMNI_BUILD_TESTS)
   add_executable(test_hybrid tests/test_hybrid.cpp)
   target_link_libraries(test_hybrid PRIVATE omni_engine)
 
+  # 内核正确性（Q4_0/Q8_0 dot vs 标量参考、4 行整数 kernel、分页 KV、分块 top-k）
+  # 与 exp 近似精度。这两个是 scripts/ci_cpp.py 编译的同一批文件；
+  # cmake 这条路径以前漏了它们，而 Linux CI 只走 cmake —— 等于 CI 里从没跑过。
+  add_executable(test_kernel_correctness tests/test_kernel_correctness.cpp)
+  target_link_libraries(test_kernel_correctness PRIVATE omni_engine)
+
+  add_executable(test_exp_accuracy tests/test_exp_accuracy.cpp)
+  target_link_libraries(test_exp_accuracy PRIVATE omni_engine)
+
+  # lm_head 分块 top-k 的端到端回归（需要模型文件，CI 里跑 tiny）
+  add_executable(test_lmhead_topk tests/test_lmhead_topk.cpp)
+  target_link_libraries(test_lmhead_topk PRIVATE omni_engine)
+
   enable_testing()
   add_test(NAME omni_ops COMMAND test_ops)
 endif()

@@ -362,6 +362,53 @@ int cmd_bench_repeat(omni::Qwen2Runner& runner, int prefill_tokens, int decode_t
     return 0;
 }
 
+// 对比 "整份 logits + 外部 argmax" 与 "lm_head 分块 top-k（不物化整行）" 两条解码路径。
+//
+// 为什么放在 CLI 而不是只放测试里：这个优化的收益在**内存流量**层面
+// （每 token 少写 vocab*4 字节），只有在真实模型的 decode 循环里量得出来；
+// 单测只能证明它算得对（见 core_engine/tests/test_lmhead_topk.cpp）。
+void run_bench_variant(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens, int repeat,
+                       int topk_chunk, const char* tag) {
+    std::vector<double> tps;
+    for (int i = 0; i < repeat; ++i) {
+        runner.reset(0);
+        runner.set_topk_chunk_rows(topk_chunk);
+        std::vector<int32_t> ids(static_cast<size_t>(prefill_tokens));
+        for (int k = 0; k < prefill_tokens; ++k) {
+            ids[static_cast<size_t>(k)] = (k * 7 + 3) % runner.vocab_size();
+        }
+        std::vector<float> logits;
+        if (!runner.prefill(ids.data(), prefill_tokens, &logits)) return;
+        int pos = prefill_tokens;
+        const double t1 = now_ms();
+        if (topk_chunk > 0) {
+            // 喂进去的必须是**上一次**得到的 argmax（贪心解码）。
+            // 第一版直接用了未初始化的 ti[0]，两条路径走的根本不是同一串 token，
+            // 那个 A/B 数字（分块反而慢 2 倍）是假的，已作废。
+            float tv[5];
+            int32_t ti[5] = {0, 0, 0, 0, 0};
+            int next = 0;
+            for (int k = 0; k < decode_tokens; ++k) {
+                if (!runner.decode_topk(next, pos++, 5, tv, ti)) break;
+                next = ti[0];
+            }
+        } else {
+            for (int k = 0; k < decode_tokens; ++k) {
+                int best = 0;
+                for (int v = 1; v < runner.vocab_size(); ++v) {
+                    if (logits[v] > logits[best]) best = v;
+                }
+                if (!runner.decode(best, pos++, &logits)) break;
+            }
+        }
+        tps.push_back(decode_tokens * 1000.0 / (now_ms() - t1));
+    }
+    std::sort(tps.begin(), tps.end());
+    std::printf("{\"variant\": \"%s\", \"topk_chunk\": %d, \"repeat\": %d, "
+                "\"tok_per_sec_min\": %.2f, \"tok_per_sec_median\": %.2f, \"tok_per_sec_max\": %.2f}\n",
+                tag, topk_chunk, repeat, tps.front(), tps[tps.size() / 2], tps.back());
+}
+
 int cmd_bench(omni::Qwen2Runner& runner, int prefill_tokens, int decode_tokens) {
     std::vector<int32_t> ids(static_cast<size_t>(prefill_tokens));
     for (int i = 0; i < prefill_tokens; ++i) ids[static_cast<size_t>(i)] = (i * 7) % runner.vocab_size();
@@ -610,6 +657,19 @@ int main(int argc, char** argv) {
         }
         if (prefixes.empty()) prefixes = {64, 256, 512, 1024};
         return cmd_session(runner, prefixes, new_len < 1 ? 1 : new_len);
+    }
+    if (cmd == "lmhead-bench") {
+        // omni_cli lmhead-bench MODEL [prefill] [decode] [repeat] [chunk]
+        // 交替 A/B：每轮先跑"全量 logits + 外部 argmax"再跑"分块 top-k"，避开时段漂移。
+        const int pre = argc > 3 ? std::atoi(argv[3]) : 16;
+        const int dec = argc > 4 ? std::atoi(argv[4]) : 24;
+        const int rep = argc > 5 ? std::atoi(argv[5]) : 5;
+        const int chunk = argc > 6 ? std::atoi(argv[6]) : 2048;
+        for (int round = 0; round < 3; ++round) {
+            run_bench_variant(runner, pre, dec, rep, 0, "full_logits");
+            run_bench_variant(runner, pre, dec, rep, chunk, "chunked_topk");
+        }
+        return 0;
     }
     if (cmd == "bench" || cmd == "bench-median") {
         const int pre = argc > 3 ? std::atoi(argv[3]) : 32;

@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // SIMD 分支：x86 走 AVX2，ARM 走 NEON，两条都是实测路径（NEON 从 v0.7 起就有）。
@@ -667,6 +669,191 @@ void matmul_q4_0_q8(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
     }
 }
 
+// ---------------------------------------------------------------------------
+// 分块 top-k（"不物化整行 logits"）
+// ---------------------------------------------------------------------------
+namespace {
+
+// 行块内跑一遍点积，同时维护块内 top-k。
+//
+// 两条容易写错、且都真实错过的地方：
+//   1) 块内必须保留 k 个候选，不能只留最大值 —— 全局前 5 可能全落在同一块里，
+//      只留 1 个就会丢 4 个（chunk=2048 上必然复现）。
+//   2) 候选必须**带着值一起存**。只存下标、事后重算来比值是不行的：
+//      归并时要比的是"那一次点积算出来的值"，重算会得到相同的位模式，
+//      但跨块比较时就拿不到块内当时的真正排位了（chunk=128 顺序错就是这么来的）。
+//
+// 排序键：值降序；值相等时下标升序（= 并列取最小下标，与全量扫描"严格大于才更新"一致）。
+void run_block_topk(const void* w, DType dtype, int64_t row0, int64_t rows, int64_t n_cols,
+                    const float* x, float* out_logits, int k,
+                    float* bval, int32_t* bidx, int& bhave) {
+    const int64_t nb = n_cols / kQK;
+    for (int64_t i = 0; i < rows; ++i) {
+        const int64_t r = row0 + i;
+        float v;
+        switch (dtype) {
+            case DType::Q4_0: {
+                const auto* p = static_cast<const block_q4_0*>(w) + r * nb;
+                v = vec_dot_q4_0(p, x, n_cols);
+            } break;
+            case DType::Q8_0: {
+                const auto* p = static_cast<const block_q8_0*>(w) + r * nb;
+                v = vec_dot_q8_0(p, x, n_cols);
+            } break;
+            case DType::F16: {
+                const auto* p = static_cast<const uint16_t*>(w) + r * n_cols;
+                float acc = 0.0f;
+                for (int64_t j = 0; j < n_cols; ++j) acc += fp16_to_fp32(p[j]) * x[j];
+                v = acc;
+            } break;
+            case DType::F32:
+            default: {
+                const auto* p = static_cast<const float*>(w) + r * n_cols;
+                v = dot_f32(p, x, n_cols);
+            } break;
+        }
+        if (out_logits) out_logits[r] = v;
+        if (!bval || !bidx) continue;
+        const int32_t ri = static_cast<int32_t>(r);
+        int pos = (bhave < k) ? bhave : (k - 1);
+        while (pos > 0) {
+            const bool better = (v > bval[pos - 1]) || (v == bval[pos - 1] && ri < bidx[pos - 1]);
+            if (!better) break;
+            bval[pos] = bval[pos - 1];
+            bidx[pos] = bidx[pos - 1];
+            --pos;
+        }
+        if (bhave < k) {
+            bval[pos] = v;
+            bidx[pos] = ri;
+            ++bhave;
+        } else if ((v > bval[k - 1]) || (v == bval[k - 1] && ri < bidx[k - 1])) {
+            bval[pos] = v;
+            bidx[pos] = ri;
+        }
+    }
+}
+
+}  // namespace
+
+void matmul_topk_parallel(const void* w, DType dtype, int64_t n_rows, int64_t n_cols,
+                          const float* x, int chunk_rows, int k,
+                          float* top_values, int32_t* top_indices, int* top_count,
+                          ThreadPool* pool) {
+    if (n_rows <= 0) return;
+    if (chunk_rows < 1) chunk_rows = 1;
+    if (chunk_rows > n_rows) chunk_rows = static_cast<int>(n_rows);
+    if (k > 64) k = 64;
+
+    // 分块版必须是**并行**的：单线程只有 1.7 GB/s，而对面的全量路径用 8 线程能到 18 GB/s，
+    // 差 10 倍。第一版忘了并行，实测 chunked 只有 5.3~6.1 tok/s vs full 13.4~15.4（慢 2.4 倍），
+    // 与"少写 608 KB/token"的机制预期完全相反 —— 这就是它被发现的方式。
+    int64_t n_block = (n_rows + chunk_rows - 1) / chunk_rows;
+    const bool par = pool && n_block > 1;
+    if (!par) n_block = 1;
+
+    // 每块一份 (k 值, k 下标) 的局部结果。相对整行 logits（vocab*4 = 608 KB），
+    // n_block*k*8 字节（默认 74*5*8 = 3 KB）可以忽略。
+    std::vector<float> bvals(static_cast<size_t>(n_block) * static_cast<size_t>(k));
+    std::vector<int32_t> bidxs(static_cast<size_t>(n_block) * static_cast<size_t>(k));
+    std::vector<int> bcount(static_cast<size_t>(n_block), 0);
+
+    auto do_blocks = [&](int64_t b0, int64_t b1) {
+        for (int64_t bi = b0; bi < b1; ++bi) {
+            const int64_t r0 = bi * chunk_rows;
+            const int64_t rows = std::min<int64_t>(chunk_rows, n_rows - r0);
+            run_block_topk(w, dtype, r0, rows, n_cols, x, nullptr, k,
+                           bvals.data() + bi * k, bidxs.data() + bi * k, bcount[static_cast<size_t>(bi)]);
+        }
+    };
+    if (par) {
+        pool->parallel_for(n_block, do_blocks);
+    } else {
+        do_blocks(0, n_block);
+    }
+
+    // 归并必须**按块号顺序**做（k 路归并是逐次两两合并，顺序影响并列候选的先后）。
+    // 块的遍历顺序与全量扫描一致 → "并列取最小下标"这条语义在块边界处不会失守。
+    float tv[64];
+    int32_t ti[64];
+    int have = 0;
+    for (int64_t bi = 0; bi < n_block; ++bi) {
+        const float* bv = bvals.data() + bi * k;
+        const int32_t* bidx = bidxs.data() + bi * k;
+        const int bhave = bcount[static_cast<size_t>(bi)];
+        int a = 0, b = 0, out = 0;
+        float nv[64];
+        int32_t ni[64];
+        while (out < k && (a < have || b < bhave)) {
+            bool take_a;
+            if (a >= have) take_a = false;
+            else if (b >= bhave) take_a = true;
+            else take_a = (tv[a] > bv[b]) || (tv[a] == bv[b] && ti[a] < bidx[b]);
+            if (take_a) { nv[out] = tv[a]; ni[out] = ti[a]; ++a; }
+            else        { nv[out] = bv[b]; ni[out] = bidx[b]; ++b; }
+            ++out;
+        }
+        for (int i = 0; i < out; ++i) { tv[i] = nv[i]; ti[i] = ni[i]; }
+        have = out;
+    }
+    if (top_values && top_indices) {
+        for (int i = 0; i < k; ++i) {
+            if (i < have) { top_values[i] = tv[i]; top_indices[i] = ti[i]; }
+            else          { top_values[i] = 0.0f;  top_indices[i] = -1; }
+        }
+    }
+    if (top_count) *top_count = have;
+}
+
+void matmul_topk(const void* w, DType dtype, int64_t n_rows, int64_t n_cols,
+                 const float* x, int chunk_rows,
+                 float* logits_out, int k, float* top_values, int32_t* top_indices) {
+    if (n_rows <= 0) return;
+    if (chunk_rows < 1) chunk_rows = 1;
+    if (chunk_rows > n_rows) chunk_rows = static_cast<int>(n_rows);
+    if (k > 64) k = 64;   // 超过 64 不打算支持：调用方要的永远是 1~20
+
+    float tv[64];
+    int32_t ti[64];
+    float bv[64];
+    int32_t bi[64];
+    int have = 0;
+
+    // 块的遍历顺序必须与全量扫描一致（r 从 0 到 n_rows-1），
+    // 否则"并列取最小下标"这条语义会在块边界处失守。
+    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+        const int64_t rows = std::min<int64_t>(chunk_rows, n_rows - r0);
+        int bhave = 0;
+        const bool want = (top_values != nullptr && top_indices != nullptr);
+        run_block_topk(w, dtype, r0, rows, n_cols, x, logits_out,
+                       want ? k : 0, want ? bv : nullptr, want ? bi : nullptr, bhave);
+        if (!want) continue;
+
+        // k 路归并：两段有序表取前 k。比较键 = (值降序, 下标升序)。
+        int a = 0, b = 0, out = 0;
+        float nv[64];
+        int32_t ni[64];
+        while (out < k && (a < have || b < bhave)) {
+            bool take_a;
+            if (a >= have) take_a = false;
+            else if (b >= bhave) take_a = true;
+            else take_a = (tv[a] > bv[b]) || (tv[a] == bv[b] && ti[a] < bi[b]);
+            if (take_a) { nv[out] = tv[a]; ni[out] = ti[a]; ++a; }
+            else        { nv[out] = bv[b]; ni[out] = bi[b]; ++b; }
+            ++out;
+        }
+        for (int i = 0; i < out; ++i) { tv[i] = nv[i]; ti[i] = ni[i]; }
+        have = out;
+    }
+
+    if (top_values && top_indices) {
+        for (int i = 0; i < k; ++i) {
+            if (i < have) { top_values[i] = tv[i]; top_indices[i] = ti[i]; }
+            else          { top_values[i] = 0.0f;  top_indices[i] = -1; }
+        }
+    }
+}
+
 bool omni_simd_selfcheck(std::string* detail) {
     block_q4_0 w4[2]{};
     block_q8_0 w8[2]{};
@@ -765,7 +952,81 @@ void rope_apply(float* q, float* k, int64_t n_head, int64_t n_kv_head,
     }
 }
 
+#if defined(__AVX2__)
+// Cephes 的 exp 多项式，8 lane。系数与原实现逐位对齐 —— 这条链路的次序错了会让
+// exp(x) 变成 exp(x)+1（真实发生过一次，靠 numpy parity 才发现）。
+//
+// 关键次序（不要"整理"成更好看的形式）：
+//   z = fx - tmp*f1 - tmp*f2      Cephes 的两个 fnmadd 都按 -f2 展开
+//   y = (y*z2 + z) + 1            先乘加再 +1，顺序写反结果差 1
+static inline __m256 omni_exp_ps256(__m256 fx) {
+    const __m256 exp_hi = _mm256_set1_ps(88.3762626647949f);
+    const __m256 exp_lo = _mm256_set1_ps(-88.3762626647949f);
+    fx = _mm256_min_ps(fx, exp_hi);
+    fx = _mm256_max_ps(fx, exp_lo);
+
+    const __m256 f1 = _mm256_set1_ps(0.693359375f);
+    const __m256 f2 = _mm256_set1_ps(-2.12194440e-4f);
+    __m256 tmp = _mm256_mul_ps(fx, _mm256_set1_ps(1.44269504088896341f));
+    tmp = _mm256_floor_ps(_mm256_add_ps(tmp, _mm256_set1_ps(0.5f)));
+
+    __m256 z = _mm256_fnmadd_ps(tmp, f1, fx);
+    z = _mm256_fnmadd_ps(tmp, f2, z);
+
+    __m256 y = _mm256_set1_ps(1.9875691500E-4f);
+    y = _mm256_mul_ps(y, z);
+    y = _mm256_add_ps(y, _mm256_set1_ps(1.3981999507E-3f));
+    y = _mm256_mul_ps(y, z);
+    y = _mm256_add_ps(y, _mm256_set1_ps(8.3334519073E-3f));
+    y = _mm256_mul_ps(y, z);
+    y = _mm256_add_ps(y, _mm256_set1_ps(4.1665795894E-2f));
+    y = _mm256_mul_ps(y, z);
+    y = _mm256_add_ps(y, _mm256_set1_ps(1.6666665459E-1f));
+    y = _mm256_mul_ps(y, z);
+    y = _mm256_add_ps(y, _mm256_set1_ps(5.0000001201E-1f));
+
+    const __m256 z2 = _mm256_mul_ps(z, z);
+    y = _mm256_add_ps(_mm256_mul_ps(y, z2), z);   // y*z2 + z
+    y = _mm256_add_ps(y, _mm256_set1_ps(1.0f));   // 再 +1（顺序不能反）
+
+    __m256i e = _mm256_cvtps_epi32(tmp);
+    e = _mm256_slli_epi32(_mm256_add_epi32(e, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(e));
+}
+#endif
+
+float omni_exp_approx(float x) {
+#if defined(__AVX2__)
+    alignas(32) float out[8];
+    _mm256_store_ps(out, omni_exp_ps256(_mm256_set1_ps(x)));
+    return out[0];
+#else
+    // 非 AVX2 平台直接给高精度 exp：这个导出只用于精度自检，
+    // 与内核走不同实现这件事在这里是明确的，不是隐藏的。
+    return std::exp(x);
+#endif
+}
+
 void swiglu(const float* gate, const float* up, float* out, int64_t n) {
+#if defined(__AVX2__)
+    if (!g_force_scalar) {
+        int64_t i = 0;
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 sign = _mm256_set1_ps(-0.0f);
+        for (; i + 8 <= n; i += 8) {
+            const __m256 g = _mm256_loadu_ps(gate + i);
+            // silu(g) = g / (1 + exp(-g))
+            const __m256 e = omni_exp_ps256(_mm256_xor_ps(g, sign));
+            const __m256 silu = _mm256_div_ps(g, _mm256_add_ps(one, e));
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(silu, _mm256_loadu_ps(up + i)));
+        }
+        for (; i < n; ++i) {
+            const float g = gate[i];
+            out[i] = (g / (1.0f + std::exp(-g))) * up[i];
+        }
+        return;
+    }
+#endif
     for (int64_t i = 0; i < n; ++i) {
         const float g = gate[i];
         const float silu = g / (1.0f + std::exp(-g));

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <vector>
 
 #include "omni/omni_ops.h"
 
@@ -40,6 +41,36 @@ void cpu_rows(const void* w, DType dtype, const float* x, float* y,
     }
 }
 
+
+// 与 cpu_rows 逐行完全相同的内核，但作用在**临时缓冲**上：
+// 标定只需要一个"每毫秒能算多少行"的数字，不该有副作用。
+// 上一版直接拿调用方的 y 做采样，把 y 写成了标定用的那 n 行结果 ——
+// 于是"上传字节数 == 权重字节数（且仅一次）"和"结果 == 纯 CPU"两条断言必然崩
+// （实测 max|diff| 从 2.86e-06 变成 8.32）。同步到 GPU 的只是前 n 行，
+// 后面那 3584 行就一直是标定留下的残值。
+void cpu_rows_scratch(const void* w, DType dtype, const float* x, float* scratch,
+                      int64_t row_begin, int64_t row_end, int64_t cols) {
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        switch (dtype) {
+            case DType::Q4_0:
+                scratch[r] = vec_dot_q4_0(static_cast<const block_q4_0*>(w) + r * (cols / kQK), x, cols);
+                break;
+            case DType::Q8_0:
+                scratch[r] = vec_dot_q8_0(static_cast<const block_q8_0*>(w) + r * (cols / kQK), x, cols);
+                break;
+            case DType::F16: {
+                const auto* pp = static_cast<const uint16_t*>(w) + r * cols;
+                float acc = 0.0f;
+                for (int64_t i = 0; i < cols; ++i) acc += fp16_to_fp32(pp[i]) * x[i];
+                scratch[r] = acc;
+                break;
+            }
+            default:
+                scratch[r] = dot_f32(static_cast<const float*>(w) + r * cols, x, cols);
+                break;
+        }
+    }
+}
 }  // namespace
 
 HybridExecutor::HybridExecutor(ThreadPool* pool, AccelBackend* accel, double gpu_share)
@@ -67,22 +98,45 @@ void HybridExecutor::calibrate(int key, const void* w, DType dtype, const float*
     const int64_t n = std::min<int64_t>({sample_rows, rows, 512});
     if (n < 8) return;
 
-    // GPU 样本（同步跑完再计时）
-    const double g0 = now_ms();
+    // 采样缓冲：GPU 与 CPU 各用一份，**绝不碰调用方的 y**。
+    // 早期版本直接拿 y 做采样，把 y[0..n) 写成了标定结果 —— 于是
+    // "上传字节数 == 权重字节数（且仅一次）"和"结果 == 纯 CPU"必然崩。
+    // n <= 512，只在第一次 gemv 分配一次。
+    static thread_local std::vector<float> gpu_scratch;
+    static thread_local std::vector<float> cpu_scratch;
+    if (static_cast<int64_t>(gpu_scratch.size()) < n) gpu_scratch.resize(static_cast<size_t>(n));
+    if (static_cast<int64_t>(cpu_scratch.size()) < n) cpu_scratch.resize(static_cast<size_t>(n));
+
+    // 采样：GPU 与 CPU 各跑 kCalibReps 遍取**最小**耗时。
+    //   * 只写临时缓冲，绝不碰调用方的 y（上一版直接拿 y 采样，把 y 写成了标定结果，
+    //     于是"结果 == 纯 CPU"必然崩：实测 max|diff| 8.32、2631 行不一致）。
+    //   * 取最小值而不是平均：被抢占只会让时间变长，不会变短，所以最小值最接近真实速度。
+    //     单次采样在高负载机器上会把 share 推到 0.05/0.95 的端点（12 次连跑偶发 1 次）。
+    //   * 复采样必须放在临时缓冲上才是安全的 —— 这也是"副作用"那条限制的正解。
+    constexpr int kCalibReps = 5;
+    double min_gpu_ms = 1e30, min_cpu_ms = 1e30;
     std::string err;
-    if (!accel_->matvec_async(key, dtype, x, y, n, cols, &err)) return;
-    if (!accel_->finish(&err)) return;
-    const double gpu_ms = now_ms() - g0;
+    for (int rep = 0; rep < kCalibReps; ++rep) {
+        const double g0 = now_ms();
+        if (!accel_->matvec_async(key, dtype, x, gpu_scratch.data(), n, cols, &err)) return;
+        if (!accel_->finish(&err)) return;
+        min_gpu_ms = std::min(min_gpu_ms, now_ms() - g0);
+    }
+    for (int rep = 0; rep < kCalibReps; ++rep) {
+        const double c0 = now_ms();
+        cpu_rows_scratch(w, dtype, x, cpu_scratch.data(), 0, n, cols);
+        min_cpu_ms = std::min(min_cpu_ms, now_ms() - c0);
+    }
 
-    // CPU 样本（单线程计时，代表"每 ms 能算多少行"；并行度误差由上限 0.95 兜住）
-    const double c0 = now_ms();
-    cpu_rows(w, dtype, x, y, 0, n, cols);
-    const double cpu_ms = now_ms() - c0;
-
-    if (gpu_ms <= 0.0 || cpu_ms <= 0.0) return;
-    const double r_gpu = static_cast<double>(n) / gpu_ms;    // 行/ms
-    const double r_cpu = static_cast<double>(n) / cpu_ms;
+    // 计时粒度不够时会是 0：这时不置 calibrated_，下一次 gemv 会再试。
+    // 调用方必须容忍"没标定"这个状态（test_hybrid 的断言已按此改）。
+    if (min_gpu_ms <= 0.0 || min_cpu_ms <= 0.0) return;
+    const double r_gpu = static_cast<double>(n) / min_gpu_ms;    // 行/ms
+    const double r_cpu = static_cast<double>(n) / min_cpu_ms;
     double share = r_gpu / (r_gpu + r_cpu);
+    // 夹到 [0.05, 0.95]：这是"至少留一点给另一侧"的工程下限/上限，
+    // 不是测量值本身。测试断言的 [0.05, 0.95] 与这里保持一致。
+    if (!(share > 0.0)) share = 0.05;          // NaN 也走这条
     if (share < 0.05) share = 0.05;
     if (share > 0.95) share = 0.95;
     gpu_share_ = share;

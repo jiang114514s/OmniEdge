@@ -28,6 +28,36 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
 }
 
+// 从一份已经算好的 logits 里取 top-k：按 (-值, 下标) 降序，并列取最小下标。
+// 只在 GPU 混合路径上用到（那条路径本来就产出整份 logits）；
+// 纯 CPU 走 matmul_topk 的分块路径，不物化整行。
+void topk_scan_logits(const float* v, int n, int k, float* out_val, int32_t* out_idx) {
+    if (k > 64) k = 64;
+    int have = 0;
+    for (int i = 0; i < n; ++i) {
+        int pos = have;
+        while (pos > 0) {
+            const bool better = (v[i] > out_val[pos - 1]) ||
+                                (v[i] == out_val[pos - 1] && i < out_idx[pos - 1]);
+            if (!better) break;
+            if (pos < k) {
+                out_val[pos] = out_val[pos - 1];
+                out_idx[pos] = out_idx[pos - 1];
+            }
+            --pos;
+        }
+        if (pos < k) {
+            out_val[pos] = v[i];
+            out_idx[pos] = i;
+            if (have < k) ++have;
+        }
+    }
+    for (int i = have; i < k; ++i) {
+        out_val[i] = 0.0f;
+        out_idx[i] = -1;
+    }
+}
+
 }  // namespace
 
 bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
@@ -666,6 +696,16 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
 }
 
 bool Qwen2Runner::forward(int32_t token, int pos, std::vector<float>* logits) {
+    return forward_impl(token, pos, logits, 0, nullptr, nullptr);
+}
+
+bool Qwen2Runner::decode_topk(int32_t token, int pos, int k, float* values, int32_t* indices) {
+    if (k <= 0 || !values || !indices) return false;
+    return forward_impl(token, pos, nullptr, k, values, indices);
+}
+
+bool Qwen2Runner::forward_impl(int32_t token, int pos, std::vector<float>* logits, int k,
+                              float* top_values, int32_t* top_indices) {
     // 词嵌入查表（embed 可能是 Q8_0/Q4_0/f16/f32，统一反量化到 x_）
     const int64_t row = token;
     const int64_t cols = hidden_;
@@ -695,8 +735,19 @@ bool Qwen2Runner::forward(int32_t token, int pos, std::vector<float>* logits) {
     // 输出层是最大的一次 GEMV（151936×896），有 GPU 就交给混合执行器：GPU 跑前 75% 行，
     // CPU 线程池同时跑剩下的行，最后合并。没有 GPU 时退化为普通 matmul。
     if (hybrid_ && out_w_handle_ >= 0) {
+        // GPU 混合路径的产物就是整份 logits；分块 top-k 只服务于纯 CPU 的采样路径，
+        // 所以这里仍然写出 logits_，再从 logits_ 上取 top-k。
         hybrid_->gemv(out_w_handle_, out_w_.data, out_w_.dtype, xn_, logits_,
                       vocab_size_, hidden_);
+        if (k > 0) topk_scan_logits(logits_, vocab_size_, k, top_values, top_indices);
+    } else if (k > 0) {
+        // 分块：每块算 chunk 行，只保留 k 个候选。**不** 传 logits_ 当整行输出
+        // —— 传了就等于把"不物化整行"这件事取消了。
+        // 并行分块：块间并行、归并按块号顺序。语义与 matmul_topk 完全相同。
+        int have = 0;
+        matmul_topk_parallel(out_w_.data, out_w_.dtype, vocab_size_, hidden_, xn_,
+                             topk_chunk_rows_, k, top_values, top_indices, &have, pool_);
+        for (int i = have; i < k; ++i) { top_values[i] = 0.0f; top_indices[i] = -1; }
     } else {
         matmul(out_w_, xn_, logits_, vocab_size_, hidden_);
     }

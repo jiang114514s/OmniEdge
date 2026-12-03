@@ -11,6 +11,7 @@
 
 #include <string>
 
+#include "omni/omni_thread_pool.h"
 #include "omni/omni_types.h"
 
 namespace omni {
@@ -42,6 +43,46 @@ float vec_dot_q4_0_q8_0(const block_q4_0* w, const block_q8_0* xq,
 void matmul_q4_0_q8(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
                     const block_q8_0* xq, const int32_t* xsum, float* y);
 
+// ---------------------------------------------------------------------------
+// 分块 top-k：边算边取，不物化整行 logits（v0.11 roadmap 第 3 条）
+// ---------------------------------------------------------------------------
+//
+// 为什么要有：lm_head 是 151936x896 —— 每 token 算完要写 608 KB 的 logits 数组，
+// decode 时这是除权重之外最大的一笔内存流量，而采样只需要最大的那 5 个。
+// 分块版每块只保留 k 个候选（几十字节），全量写回量从 vocab*4 字节降到 0。
+//
+// 语义保证（硬要求，测试见 core_engine/tests/test_kernel_correctness.cpp 的 G 组）：
+//   * top-k 的**取值**与"用同一条点积内核逐行算出的整行 logits"上的 top-k 一致；
+//   * 并列时取**最小下标**（与全量扫描"严格大于才更新"的语义一致）；
+//   * 结果按 (-值, 下标) 降序。
+//
+// 注意（负结果，别踩第二次）：不要拿"整行 matmul 的输出"当参考去做逐位对比。
+// 真实 0.5B 模型上实测 chunk=128 时出现过"集合相同、顺序不同"：
+// 不同块里数学上相等、浮点上差几个 ulp 的候选先后不定。分块版只对
+// **同一条点积内核**的逐行结果逐位一致；跨内核比较只能在"集合"层面比。
+//
+// 激活用浮点 x（与 dot_row 语义相同）。不接 Q8_0 激活是刻意的：再量化一次会引入
+// 与 matmul 路径不同的舍入，等于凭空多一处数值分歧。
+//
+//   chunk_rows 行块大小（1 = 逐行）；logits_out 非空时顺便写满整行；
+//   k <= 64，不够的位置填 0 / -1。
+void matmul_topk(const void* w, DType dtype, int64_t n_rows, int64_t n_cols,
+                 const float* x, int chunk_rows,
+                 float* logits_out, int k, float* top_values, int32_t* top_indices);
+
+// 并行版：行块之间并行（每块一份 k 值/k 下标局部结果，最后按块号顺序 k 路归并）。
+//
+// **这是 lm_head 真正该走的入口**：分块版的收益只有并行之后才成立。
+// 单线程量级是 1.7 GB/s，而全量路径用 8 线程能到 18 GB/s —— 差 10 倍，
+// 少写 608 KB/token 省下的流量根本补不上。实测（真实 0.5B，同轮交替，CPU 74%）：
+//   全量 logits + 外部 argmax：13.4~15.4 tok/s
+//   分块 top-k 单线程        ： 5.3~6.1 tok/s   ← 第一版就是这样，慢 2.4 倍
+// 归并放在最后串行做（n_block 个块，O(n_block*k)）；块号顺序保证并列语义不退。
+void void matmul_topk_parallel(const void* w, DType dtype, int64_t n_rows, int64_t n_cols,
+                          const float* x, int chunk_rows, int k,
+                          float* top_values, int32_t* top_indices, int* top_count,
+                          ThreadPool* pool);
+
 // ---- 整数点积开关（默认开）。OMNI_INT_DOT=0 关闭，用于与 Python 参考实现逐位对拍。
 bool int_dot_enabled();
 void set_int_dot(bool on);
@@ -60,6 +101,12 @@ void rope_apply(float* q, float* k, int64_t n_head, int64_t n_kv_head,
 
 // ---- SwiGLU: out = silu(gate) * up
 void swiglu(const float* gate, const float* up, float* out, int64_t n);
+
+// 测试导出：AVX2 的 Cephes 多项式 exp（只取 8 lane 的第 0 条）。
+// 存在的理由：swiglu 的性能来自这条近似，而"近似"必须被量化地钉住 ——
+// tests/test_exp_accuracy.cpp 用它做相对误差断言（系数写错会让 exp(x) 变 exp(x)+1，
+// 那是真实发生过的 bug，靠 numpy parity 才发现，代价太大）。
+float omni_exp_approx(float x);
 
 // ---- 运行时自检：向量内核与标量内核数值对拍
 //   x86 上是 AVX2 vs 标量，ARM 上是 NEON vs 标量；失败时自动退回标量并返回 false。

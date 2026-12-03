@@ -89,6 +89,17 @@ public:
     int batch_cap() const { return batch_cap_; }
 
     int vocab_size() const { return vocab_size_; }
+
+    // ---- lm_head 分块 top-k（v0.11 roadmap 第 3 条）----
+    // 返回最后一个位置的 top-k，**不**物化整行 logits：
+    //   * 每块只算 chunk_rows 行，块内取 top-k 后与全局 k 路归并；
+    //   * 全量路径每 token 要写 vocab*4 = 608 KB，这条路径写回 0；
+    //   * 语义与 decode() 的完整 logits 上的 top-k 一致（见 matmul_topk 的说明与限制）。
+    // 与 decode()/prefill() 的关系：那两个必须返回完整 logits（parity / CLI / 训练对拍
+    // 都靠它），所以分块版是**另一条入口**，不是把原路径换掉。
+    bool decode_topk(int32_t token, int pos, int k, float* values, int32_t* indices);
+    int topk_chunk_rows() const { return topk_chunk_rows_; }
+    void set_topk_chunk_rows(int rows) { topk_chunk_rows_ = rows < 1 ? 1 : rows; }
     int n_threads() const { return pool_ ? pool_->size() : 1; }
     const RunStats& stats() const { return stats_; }
     // 实际落核（sched_getcpu 采样，-1 = 该平台取不到）。用来验证大核绑定没被调度器改回去。
@@ -101,6 +112,10 @@ public:
 
 private:
     bool ensure_tensor(const char* name, TensorView* out, std::string* err);
+    // forward 的公共骨架：只差最后一步"算 logits"（全量 / 分块 top-k）。
+    // logits 非空 = 要全量；k>0 = 要 top-k。GPU 混合路径两者可以同时要（只算一次）。
+    bool forward_impl(int32_t token, int pos, std::vector<float>* logits, int k,
+                      float* top_values, int32_t* top_indices);
     bool forward(int32_t token, int pos, std::vector<float>* logits);
 
     float dot_row(const TensorView& w, int64_t row, int64_t cols, const float* x) const;
@@ -160,6 +175,10 @@ private:
     float* ffn_ = nullptr;
     float* logits_ = nullptr;
     float* scores_ = nullptr;
+
+    // lm_head 分块大小（行）。块内候选表只有 k 个槽位、与行数无关，
+    // 所以这个值权衡的是"归并次数 vs 循环/指令缓存开销"，2048 是个中间值。
+    int topk_chunk_rows_ = 2048;
 
     RunStats stats_;
     double ttft_start_ms_ = 0.0;

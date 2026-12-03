@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""
+C++ 闸门：编译并运行 core_engine 的全部测试，任一非零退出即失败。
+
+    python scripts/ci_cpp.py                 # 自动找编译器（zig > g++ > clang++），全绿返回 0
+    python scripts/ci_cpp.py --jobs 4        # 并行编译（本机 8 逻辑核，默认 min(4, cpu)）
+    python scripts/ci_cpp.py --only test_ops # 只跑一份
+    python scripts/ci_cpp.py --target host   # host=本机默认目标；mingw=zig 显式 x86_64-windows-gnu
+    python scripts/ci_cpp.py --allow-missing # 找不到编译器时算通过（默认算失败）
+
+为什么要有这份脚本：
+  * CMake 在"只有 Python 的 Windows 机器"上不存在（本仓库的实测环境就是这样，见 docs/build.md），
+    而 release.py 的 C++ 闸门以前只是"找到 build/test_ops 就跑一下"，找不到就当没这条闸门；
+  * 于是"测试没跑"和"测试通过"在日志里长得一样 —— 这正是要堵的洞。
+    本脚本的立场：**编不过 = 失败，找不到编译器 = 失败**（除非显式 --allow-missing）。
+
+几个实打实的坑（写进代码，不只写在文档里）：
+  1. zig 0.9.1 不认非 ASCII 路径（InvalidUtf8）。仓库在 D:\<中文>\OmniEdge 这种路径下时，
+     zig 连源文件都打不开。解决：编译与运行都在纯 ASCII 的影子目录里做
+     （默认 %TEMP%\omni_ci_cpp，里面建一个到仓库的 junction/symlink）。
+  2. 不要给通配符。shell 不一定会展开 core_engine/src/*.cpp，zig 会原样当文件名打开并报
+     BadPathName；必须先展开成完整文件列表。
+  3. Windows 上不要链接 -lpthread：zig 会报 "DLL import library for -lpthread not found"。
+  4. 输出必须显式按 UTF-8 解码。测试二进制打印中文，中文 Windows 的默认 locale 是 cp936，
+     subprocess 用 text=True 会直接 UnicodeDecodeError。这里一律捕获 bytes，
+     再按 utf-16(BOM) / utf-8 / gb18030 依次尝试解码，并把用了哪个编码打出来。
+
+产物目录：build/ci_cpp/（被 .gitignore 里的 build/ 覆盖）。仓库路径含非 ASCII 时
+它会落在影子目录（%TEMP%\omni_ci_cpp\omni\build\ci_cpp），因为 zig 连 cwd 都要求 ASCII。
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IS_WIN = os.name == "nt"
+
+# 测试清单：test_ops / test_hybrid / test_kernel_correctness 不需要外部文件；
+#   test_forward / test_prefill_parity 需要一份 .omniex（用迷你模型）。
+# 测试清单。test_ops / test_hybrid / test_kernel_correctness 不需要外部文件；
+# test_forward / test_prefill_parity 需要一份 .omniex（用迷你模型）。
+TESTS = ["test_ops", "test_hybrid", "test_kernel_correctness", "test_exp_accuracy",
+         "test_forward", "test_prefill_parity"]
+
+# 工具：omni_cli 不是"测试"，但它是跨语言 parity（scripts/ci_parity.py）要用的二进制，
+# 顺手在这里编出来，免得 parity 闸门去用几小时前别人编的旧 exe。
+TOOLS = ["omni_cli"]
+NEEDS_MODEL = {"test_forward", "test_prefill_parity"}
+
+# 与 CMakeLists.txt 的编译选项保持一致。-ffp-contract=off 是数值语义的硬要求，别动。
+# 注意 -Wall -Wextra 只报不阻断（不加 -Werror）：本仓有历史遗留告警，加 -Werror 会让
+# 闸门因为无关告警翻红，那是"测试在测别人的东西"。
+BASE_FLAGS = ["-std=c++17", "-O2", "-ffp-contract=off", "-fno-fast-math", "-Wall", "-Wextra"]
+X86_SIMD_FLAGS = ["-mavx2", "-mfma"]
+# 标量基线：把 AVX/AVX2/FMA 显式关掉，让 omni_ops.cpp 里的 #if defined(__AVX2__) 分支整份不编译，
+# 走"标量参考实现"。这条构建存在的唯一理由：证明向量内核与标量内核语义相同。
+NO_SIMD_FLAGS = ["-mno-avx", "-mno-avx2", "-mno-fma"]
+
+
+_JOBS = 4
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def decode_output(raw: bytes) -> tuple:
+    """把子进程输出解码成文本，返回 (text, encoding_used)。"""
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8/replace"
+
+
+def find_zig():
+    """ziglang 这个 pip 包把 zig 可执行文件放在自己的 site-packages 里。"""
+    try:
+        import ziglang  # type: ignore
+    except Exception:
+        return None
+    exe = "zig.exe" if IS_WIN else "zig"
+    p = Path(ziglang.__file__).parent / exe
+    return str(p) if p.exists() else None
+
+
+def find_compiler(prefer: str = "auto"):
+    """返回 (编译器路径, 前置参数)。找不到就抛 RuntimeError —— 不静默跳过。"""
+    if prefer in ("auto", "zig"):
+        zig = find_zig()
+        if zig:
+            return zig, ["c++"]
+        if prefer == "zig":
+            raise RuntimeError("指定了 --compiler zig，但找不到 ziglang 包（pip install ziglang）")
+    for name in ("g++", "clang++"):
+        p = shutil.which(name)
+        if p:
+            return p, []
+    raise RuntimeError(
+        "找不到任何 C++ 编译器：zig（pip install ziglang）、g++、clang++ 都没有。\n"
+        "  本机 zig 路径：python -c \"import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),'zig.exe'))\"")
+
+
+def ascii_repo_root() -> Path:
+    """给 zig 用的纯 ASCII 仓库根目录（zig 0.9.1 对非 ASCII 路径直接报 InvalidUtf8）。
+
+    两个坑叠在一起：
+      1) 仓库路径本身带中文 -> 建 junction/symlink，返回影子路径；
+      2) zig 自己会 realpath。哪怕命令行参数全是 ASCII，只要 cwd 在中文路径下，
+         它解析出真实路径后仍然报 InvalidUtf8（实测：源文件在 %TEMP%\\omni_ci_cpp\\omni 下全 ASCII，
+         仍然 InvalidUtf8）。所以 build 目录与 cwd 必须一起放到影子路径下，
+         不能把 -o 指回中文路径的 build/。
+    """
+    root = str(ROOT)
+    if all(ord(c) < 128 for c in root):
+        return ROOT
+    base = Path(os.environ.get("TEMP", "/tmp")) / "omni_ci_cpp"
+    base.mkdir(parents=True, exist_ok=True)
+    link = base / "omni"
+    if not link.exists():
+        try:
+            if IS_WIN:
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), root],
+                               check=True, capture_output=True)
+            else:
+                link.symlink_to(root, target_is_directory=True)
+        except Exception as exc:
+            raise RuntimeError("无法创建 ASCII 影子目录 %s -> %s: %s" % (link, root, exc))
+    return link
+
+
+def ensure_tiny_model(shadow: Path, build_dir: Path) -> Path:
+    """迷你模型：优先复用 models/tiny.omniex，没有就现场生成到 build/ci_cpp/ 下。"""
+    tiny = shadow / "models" / "tiny.omniex"
+    if tiny.exists():
+        return tiny
+    target = build_dir / "tiny.omniex"
+    if target.exists():
+        return target
+    say("[ci_cpp] 生成迷你模型 -> %s" % target)
+    mk = subprocess.run([sys.executable, "-X", "utf8",
+                         str(shadow / "converter" / "tests" / "make_tiny_model.py")],
+                        cwd=str(shadow), capture_output=True)
+    if mk.returncode != 0:
+        text, enc = decode_output(mk.stdout + mk.stderr)
+        raise RuntimeError("make_tiny_model.py 失败(%d, %s):\n%s" % (mk.returncode, enc, text))
+    conv = subprocess.run([sys.executable, "-X", "utf8", str(shadow / "converter" / "convert.py"),
+                           "--model", str(shadow / "converter" / "tests" / "tiny_qwen"),
+                           "--out", str(target), "--backend", "reference"],
+                          cwd=str(shadow), capture_output=True)
+    if conv.returncode != 0 or not target.exists():
+        text, enc = decode_output(conv.stdout + conv.stderr)
+        raise RuntimeError("convert.py 失败(%d, %s):\n%s" % (conv.returncode, enc, text))
+    return target
+
+
+def link_flags() -> list:
+    """Windows 上不要 -lpthread（zig: DLL import library for -lpthread not found）。"""
+    return [] if IS_WIN else ["-lpthread"]
+
+
+def build_one(cc, prefix, shadow: Path, build_dir: Path, name: str, target: str, extra):
+    t0 = time.time()
+    if name in TOOLS:
+        src = shadow / "tools" / (name + ".cpp")
+    else:
+        src = shadow / "core_engine" / "tests" / (name + ".cpp")
+    if not src.exists():
+        return name, False, "源码不存在: %s" % src, 0.0
+    # 必须展开成完整路径（见文件头第 2 条）
+    srcs = sorted(str(p) for p in (shadow / "core_engine" / "src").glob("*.cpp"))
+    exe = build_dir / (name + (".exe" if IS_WIN else ""))
+    cmd = ([cc] + prefix + BASE_FLAGS + extra + extra_target(target) +
+           ["-I" + str(shadow / "core_engine" / "include"), str(src)] + srcs +
+           ["-o", str(exe)] + link_flags())
+    proc = subprocess.run(cmd, cwd=str(shadow), capture_output=True)
+    out, enc = decode_output(proc.stdout + proc.stderr)
+    dt = time.time() - t0
+    if proc.returncode != 0:
+        return name, False, "编译失败 (%d, %s):\n%s" % (proc.returncode, enc, out[-4000:]), dt
+    return name, True, out.strip(), dt
+
+
+def extra_target(target: str) -> list:
+    """--target mingw：显式让 zig 走 x86_64-windows-gnu（老版 zig 的 c++ 默认目标是 msvc）。"""
+    if target == "mingw" and IS_WIN:
+        return ["-target", "x86_64-windows-gnu"]
+    return []
+
+
+def run_one(build_dir: Path, name: str, test_args):
+    exe = build_dir / (name + (".exe" if IS_WIN else ""))
+    t0 = time.time()
+    proc = subprocess.run([str(exe)] + list(test_args), cwd=str(build_dir), capture_output=True)
+    out, _enc = decode_output(proc.stdout)
+    err, enc2 = decode_output(proc.stderr)
+    dt = time.time() - t0
+    body = out + (("\n[stderr/%s]\n" % enc2) + err if err.strip() else "")
+    return name, proc.returncode, body, dt
+
+
+def count_ok(text: str) -> int:
+    return sum(1 for line in text.splitlines() if line.strip().startswith("[ OK ]"))
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="编译并运行 core_engine 全部测试")
+    ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    ap.add_argument("--only", action="append", default=None, help="只跑指定测试（可多次）")
+    ap.add_argument("--compiler", choices=["auto", "zig", "gcc"], default="auto")
+    ap.add_argument("--target", choices=["host", "mingw"], default="host")
+    ap.add_argument("--allow-missing", action="store_true",
+                    help="找不到编译器时返回 0（默认返回 1：没有编译器就是闸门没生效）")
+    args = ap.parse_args(argv)
+
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    started = time.time()
+
+    try:
+        cc, prefix = find_compiler(args.compiler)
+    except RuntimeError as exc:
+        say("[ci_cpp] 失败：%s" % exc)
+        return 0 if args.allow_missing else 1
+
+    global _JOBS
+    _JOBS = args.jobs
+    shadow = ascii_repo_root()
+    build_dir = shadow / "build" / "ci_cpp"
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    tests = args.only or TESTS
+    unknown = [t for t in tests if t not in TESTS + TOOLS]
+    if unknown:
+        say("[ci_cpp] 未知测试: %s（可选：%s）" % (", ".join(unknown), ", ".join(TESTS)))
+        return 2
+
+    say("[ci_cpp] compiler = %s %s" % (cc, " ".join(prefix)))
+    say("[ci_cpp] source   = %s" % shadow)
+    say("[ci_cpp] build    = %s" % build_dir)
+    say("[ci_cpp] python   = %s (%s)" % (sys.executable, sys.version.split()[0]))
+
+    extra = X86_SIMD_FLAGS if target_is_x86(cc, prefix) else []
+    say("[ci_cpp] 编译 %d 份测试（jobs=%d，flags=%s）"
+        % (len(tests), args.jobs, " ".join(extra) or "(none)"))
+
+    # 1) 裸机编译（不带任何 -m*）：这一轮同时验"没有 AVX2 的机器上也能编过"。
+    #    注意 zig 的基线是 native CPU，所以"裸编译"本身仍然是 AVX2 代码 —— 见 --no-simd 的说明。
+    say("[ci_cpp] 第一步：基准编译（flags=%s，同时作为 '没有 -mavx2 时能否编过' 的检查）"
+        % (" ".join(extra) or "(none)"))
+    built_ok = build_all(cc, prefix, shadow, build_dir, tests + TOOLS, args.target, extra, say)
+    if not built_ok:
+        # 编译失败即失败。但先跑一遍"跨语言 parity"再退出：这样日志里同时能看到
+        # "哪份测试编不过"和"运行时数值对不对"，不用在一次 CI 里跑两轮才知道全貌。
+        say("[ci_cpp] 编译阶段有失败；仍运行一次跨语言 parity，便于一次看全")
+        report_parity(shadow)
+        return 1
+
+    # 2) 如果有 AVX2 标志，再编一份"标量基线"到 scalar/ 子目录。
+    #    这是唯一能证明"SIMD 内核只是更快、不是把结果搞对"的构建：
+    #    标量构建跑出来的 logits 与 AVX2 构建逐位/近似一致，才说明两条路径语义相同。
+    scalar_dir = build_dir / "scalar"
+    scalar_ok = True
+    if extra:
+        scalar_dir.mkdir(parents=True, exist_ok=True)
+        say("[ci_cpp] 第二步：标量基线编译（-mno-avx2 -mno-fma -mno-avx，输出到 scalar/）")
+        # 标量基线也编一份 omni_cli：诊断"AVX2 构建 vs 标量构建差多少"要用同源同参数的二进制，
+        # 拿别的 exe 去比等于在比两份不同的代码。
+        scalar_ok = build_all(cc, prefix, shadow, scalar_dir, tests + TOOLS, args.target,
+                              NO_SIMD_FLAGS, say, label="scalar")
+        if not scalar_ok:
+            say("[ci_cpp] 标量基线编译失败 —— 这是真缺陷（-mno-avx2 必须能编过），计入失败")
+
+    tiny = None
+    if any(t in NEEDS_MODEL for t in tests):
+        tiny = ensure_tiny_model(shadow, build_dir)
+        say("[ci_cpp] 模型   = %s (%d 字节)" % (tiny, tiny.stat().st_size))
+
+    failures = 0 if scalar_ok else 1
+    total_ok = 0
+    for name in tests:
+        test_args = [str(tiny), "1", "2", "3"] if name in NEEDS_MODEL else []
+        nm, code, out, dt = run_one(build_dir, name, test_args)
+        n_ok = count_ok(out)
+        total_ok += n_ok
+        status = "PASS" if code == 0 else "FAIL(%d)" % code
+        say("[ci_cpp] %-24s 运行 %-8s [OK]x%d  %.2fs" % (nm, status, n_ok, dt))
+        if code != 0:
+            failures += 1
+            say("-------- %s 输出 --------" % nm)
+            say(out.strip()[-6000:])
+            say("------------------------")
+            continue
+        if extra and scalar_ok and name in NEEDS_MODEL:
+            # 标量构建运行同一份模型：结果要与基准构建对齐（用例 4 的核心主张）。
+            # 标量构建里 omni_ops.cpp 的 #if defined(__AVX2__) 整份不编译，所以这一跑
+            # 同时把 test_prefill_parity 变成"纯标量路径下 batch==逐 token"。
+            _nm, scode, sout, sdt = run_one(scalar_dir, name, test_args)
+            s_ok = (scode == 0)
+            say("[ci_cpp] %-24s 标量构建 %-8s [OK]x%d  %.2fs"
+                % (nm, "PASS" if s_ok else "FAIL(%d)" % scode, count_ok(sout), sdt))
+            if not s_ok:
+                failures += 1
+                say("-------- %s（标量构建）输出 --------" % nm)
+                say(sout.strip()[-6000:])
+                say("--------------------------------")
+            elif name == "test_forward":
+                # 两份构建的 logits 差多少：AVX2 构建走 8 行批 kernel + 纵向归约，标量构建是逐 block
+                # 顺序累加，两条路径**不逐位相同**，所以把这个数打出来，别让读者以为它俩一模一样。
+                # 实测本机：tiny 1.000e-06，真实 0.5B 7.1e-05 ~ 9.6e-05（纯累加顺序差异）。
+                # 注意 x86 构建 INT_DOT 默认是**关**的（omni_ops.cpp:int_dot_enabled），所以这个差
+                # 与整数点积无关 —— 用 OMNI_INT_DOT=0 跑同一二进制，值与默认完全逐位相同。
+                delta = logits_delta(build_dir, scalar_dir, name, test_args)
+                if delta is not None:
+                    say("[ci_cpp] %-24s avx2 构建 vs 标量构建 logits max|diff| = %.3e" % (nm, delta))
+
+    elapsed = time.time() - started
+    say("")
+    if failures:
+        say("[ci_cpp] 失败：%d/%d 份测试非零退出（总耗时 %.1fs）" % (failures, len(tests), elapsed))
+        return 1
+    say("[ci_cpp] 全部通过：%d/%d 份测试，断言 [OK] 共 %d 条，总耗时 %.1fs"
+        % (len(tests), len(tests), total_ok, elapsed))
+
+    # 最后跑一次跨语言 parity（真实模型）：这是唯一能抓住"数值近似写错但单元测试看不出来"的闸门。
+    say("")
+    rc = report_parity(shadow)
+    if rc == 1:
+        say("[ci_cpp] 失败：跨语言 parity 不达标（见上）")
+        return 1
+    return 0
+
+
+def report_parity(shadow: Path) -> int:
+    """调 scripts/ci_parity.py（真实模型上的 numpy <-> C++ logits 对比）。
+
+    它比的是"数值是否对"，与 C++ 单测互补：单测证明内核自洽，parity 证明端到端没跑偏。
+    SKIP（没有真实模型）时返回 2，这里只打印不计入失败 —— 但日志里会明确写 SKIP，
+    不会伪装成通过（--allow-skip 只影响它的退出码，不影响这里的措辞）。
+    """
+    script = shadow / "scripts" / "ci_parity.py"
+    if not script.exists():
+        say("[ci_cpp] parity：找不到 %s，跳过" % script)
+        return 2
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(script), "--allow-skip"],
+                          cwd=str(shadow), capture_output=True)
+    text, _enc = decode_output(proc.stdout + proc.stderr)
+    for line in text.splitlines():
+        say(line)
+    return proc.returncode
+
+
+def build_all(cc, prefix, shadow, out_dir: Path, tests, target, flags, say, label="base"):
+    """并行编译一组测试，返回是否全部成功。失败信息直接打印。"""
+    ok_all = True
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, _JOBS)) as pool:
+        futs = [pool.submit(build_one, cc, prefix, shadow, out_dir, t, target, flags)
+                for t in tests]
+        for fut in concurrent.futures.as_completed(futs):
+            name, ok, msg, dt = fut.result()
+            say("[ci_cpp] %-24s 编译(%s) %s  %.1fs" % (name, label, "OK  " if ok else "FAIL", dt))
+            if not ok:
+                ok_all = False
+                say(msg)
+    return ok_all
+
+
+def logits_delta(dir_a: Path, dir_b: Path, name: str, test_args):
+    """对比两份构建（avx2 / 标量）跑同一份模型时的 logits 最大差；任何异常返回 None。"""
+    try:
+        _n1, c1, o1, _d1 = run_one(dir_a, name, test_args)
+        _n2, c2, o2, _d2 = run_one(dir_b, name, test_args)
+        if c1 != 0 or c2 != 0:
+            return None
+        l1 = [ln for ln in o1.splitlines() if ln.strip()]
+        l2 = [ln for ln in o2.splitlines() if ln.strip()]
+        h1 = next(i for i, ln in enumerate(l1) if ln.startswith("LOGITS"))
+        h2 = next(i for i, ln in enumerate(l2) if ln.startswith("LOGITS"))
+        a = [float(x) for x in l1[h1 + 1].split()]
+        b = [float(x) for x in l2[h2 + 1].split()]
+        if not a or len(a) != len(b):
+            return None
+        return max(abs(x - y) for x, y in zip(a, b))
+    except Exception:
+        return None
+
+
+def target_is_x86(cc, prefix) -> bool:
+    """只有 x86 主机才能加 -mavx2（ARM 主机会因为未知参数直接编不过）。"""
+    try:
+        proc = subprocess.run([cc] + prefix + ["-dumpmachine"], capture_output=True)
+        machine, _enc = decode_output(proc.stdout)
+        machine = machine.strip().lower()
+        if not machine:
+            return IS_WIN and (os.environ.get("PROCESSOR_ARCHITECTURE", "") == "AMD64")
+        return ("x86_64" in machine) or ("amd64" in machine) or ("i686" in machine)
+    except Exception:
+        return IS_WIN
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
