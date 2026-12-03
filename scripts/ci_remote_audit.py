@@ -43,17 +43,20 @@ API = "https://api.github.com/repos/jiang114514s/OmniEdge"
 # 期望值是"正确版本"的指纹。回滚后的旧版会在字节数上立刻暴露。
 MANIFEST = [
     # ---- 测试入口：回滚后是 19763 B / 485 行（12 条用例，缺 --with-cpp）
-    ("tests/run_all.py",                          27604, 653, "16 条用例 + --with-cpp/-k/--list"),
+    ("tests/run_all.py",                          27482, 636, "16 条用例 + --with-cpp/-k/--list"),
     # ---- CI：回滚后是 4154 B / 110 行（4 个 job）
     (".github/workflows/ci.yml",                   5953, 135, "5 个 job（python/cpp/jni-hostcheck/cli/parity）"),
     # ---- 闸门脚本
+    ("scripts/ci_cpp.py",                         23505, 0, "C++ 闸门（三态汇总 + CHECK-SITES 自检）"),
     ("scripts/ci_parity.py",                       9954, 222, "真实 0.5B numpy<->C++ 端到端"),
     ("scripts/ci_selftest.py",                     4680, 139, "闸门自检"),
     ("tests/test_kernel_parity.py",               15257, 319, "kernel 级对拍"),
     # ---- C++ 测试
-    ("core_engine/tests/test_kernel_correctness.cpp", 27197, 509, "算子/分页KV/分块argmax/matmul_topk"),
-    ("core_engine/tests/test_exp_accuracy.cpp",     4799, 108, "exp 近似函数级判据"),
+    ("core_engine/tests/test_kernel_correctness.cpp", 30456, 0, "算子/分页KV/分块argmax/matmul_topk(G组5条)"),
+    ("core_engine/tests/test_exp_accuracy.cpp",     5936, 0, "exp 近似函数级判据"),
     ("core_engine/tests/test_lmhead_topk.cpp",      4018, 102, "分块 top-k 等价性"),
+    ("core_engine/tests/test_forward.cpp",          5358, 0, "前向：avx2 vs 标量（原 [OK]x0）"),
+    ("core_engine/tests/test_prefill_parity.cpp",   4554, 0, "prefill vs 逐 token（原 [OK]x0）"),
     # ---- 核心源码（本版修复的主体）
     ("core_engine/src/omni_ops.cpp",              48357, 1100, "含 omni_exp_ps256 / matmul_topk_parallel"),
     ("core_engine/include/omni/omni_ops.h",        6953, 122, "含 omni_exp_approx / matmul_topk_parallel"),
