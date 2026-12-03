@@ -19,6 +19,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: 安装最小依赖（只要 numpy）
+        # 只用标准库 + numpy：这个项目的测试必须在断网机器上也能跑。
         run: pip install numpy
       - name: 生成迷你模型 + 转换 + 校验
         run: |
@@ -26,12 +27,12 @@ jobs:
           python converter/convert.py --model converter/tests/tiny_qwen \
             --out models/tiny.omniex --backend reference
           python converter/verify_omniex.py models/tiny.omniex --check-sha
-      - name: 全量自检（格式模糊测试 / 量化语义 / 分页 KV / 调度判据）
+      - name: 全量自检（量化语义 / 格式模糊测试 / 分页 KV / 调度判据 / 分块 argmax）
+        # test_cpp_parity_if_binary_present 会去 build/ci_cpp/ 找 C++ 二进制，找不到就 SKIP
+        # 并打印原因（SKIP 不计入通过数）；真正的跨语言对齐由 cpp 任务负责。
         run: python tests/run_all.py
-      - name: 发布前一致性检查（CMake / CI 引用的文件必须存在）
-        run: |
-          python -c "import sys; sys.path.insert(0,'scripts'); import publish_release as p; \
-                     problems = p.preflight(); print(problems); sys.exit(1 if problems else 0)"
+      - name: 测试产物与编码自检（仓库根不许有临时产物）
+        run: python scripts/ci_selftest.py --check
 
   cpp:
     runs-on: ubuntu-latest
@@ -41,20 +42,45 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install numpy
-      - name: 构建 core_engine + 测试
+      - name: 构建 core_engine + 测试（cmake，自带 g++）
+        # CMakeLists.txt 会构建 test_ops / test_hybrid / test_prefill_parity /
+        # test_forward / test_kernel_correctness / test_exp_accuracy 六份。
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine
           cmake --build build -j
-      - name: 单元测试（Q4 量化/点积/线程池/KV 分页）
+      - name: 单元测试（量化 / 点积 / 线程池 / KV 分页）
         run: ./build/test_ops
-      - name: 批量 prefill 与逐 token 的一致性
+      - name: 内核正确性回归（Q4_0/Q8_0 点积 vs 标量参考 / 分块 argmax / KV 分页）
+        # SKIP 必须显式可见：静默跳过的闸门比没有闸门更危险。
+        run: ./build/test_kernel_correctness
+      - name: exp 近似函数精度（swiglu 数值正确性的最短曝光点）
+        run: ./build/test_exp_accuracy
+      - name: 生成迷你模型
         run: |
           python converter/tests/make_tiny_model.py
           python converter/convert.py --model converter/tests/tiny_qwen \
             --out models/tiny.omniex --backend reference
-          ./build/test_prefill_parity models/tiny.omniex 1 2 3
+      - name: 批量 prefill 与逐 token 的一致性
+        run: ./build/test_prefill_parity models/tiny.omniex 1 2 3
+      - name: C++ 与 numpy 参考实现比对（迷你模型）
+        # 这条只验"两边一致"，不验"语义正确"：C++ 与 numpy 同时错时它照样绿（见 docs/parity.md）。
+        run: ./build/test_forward models/tiny.omniex 1 2 3
       - name: CPU/Vulkan 混合调度（mock 后端，不需要 GPU）
         run: ./build/test_hybrid
+      - name: 构建 omni_cli（跨语言 parity 要用）
+        run: |
+          mkdir -p build/ci_cpp
+          g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -Icore_engine/include \
+            tools/omni_cli.cpp core_engine/src/*.cpp -o build/ci_cpp/omni_cli -lpthread
+      - name: 跨语言 parity（真实 0.5B；拿不到模型就明确 SKIP，不算通过）
+        # 唯一能抓住"数值近似写错但单测全绿"的闸门（v0.11 的 swiglu/exp bug：
+        # 单测全绿、真实模型 max|diff| 6.03、top-5 直接改判）。
+        env:
+          OMNI_REAL_MODEL: ${{ github.workspace }}/models_real/qwen2.5-0.5b-int4.omniex
+        run: |
+          mkdir -p models_real
+          gh release download --pattern 'qwen2.5-0.5b-int4.omniex' --dir models_real || true
+          python scripts/ci_parity.py --allow-skip
 
   jni-hostcheck:
     # 没有 NDK 也能查 JNI 签名错误：用最小桩头文件编译
@@ -97,13 +123,12 @@ jobs:
       - run: pip install numpy
       - name: 构建参考前向程序
         run: |
+          mkdir -p build
           g++ -std=c++17 -O3 -ffp-contract=off -fno-fast-math \
             -Icore_engine/include core_engine/tests/test_forward.cpp \
-            core_engine/src/*.cpp -o build_test_forward -lpthread
-      - name: C++ 与 numpy 参考实现逐位比对
+            core_engine/src/*.cpp -o build/test_forward -lpthread
+      - name: C++ 与 numpy 参考实现的比对（迷你模型）
         run: |
-          mkdir -p build
-          cp build_test_forward build/test_forward
           python converter/tests/make_tiny_model.py
           python converter/convert.py --model converter/tests/tiny_qwen \
             --out models/tiny.omniex --backend reference
