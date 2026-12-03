@@ -85,6 +85,19 @@ void matmul_topk_parallel(const void* w, DType dtype, int64_t n_rows, int64_t n_
 
 // ---- 整数点积开关（默认开）。OMNI_INT_DOT=0 关闭，用于与 Python 参考实现逐位对拍。
 bool int_dot_enabled();
+
+// ---- 内核派发计数（诊断 / 闸门用）
+//
+// 为什么需要它：bench 只有"输出相等"这一条判据是不够的 ——
+// 如果 batch 路径悄悄退化成逐 token 循环，结果照样对、耗时还很好看，
+// 但你测的根本不是批处理。所以 bench 必须在计时前断言
+// "批内核确实被调用过"（matmul_q4_0 的批入口计数 >= 1）。
+//
+// 计数是原子 fetch_add，每条 matmul 一次；在生产路径上可以忽略，
+// 换来的是"这条路径真的被走过"可被机械验证。
+enum KernelId { kKernelQ4Batch8 = 0, kKernelQ4RowDot = 1, kKernelCount = 2 };
+uint64_t kernel_call_count(int which);
+void kernel_stats_reset();
 void set_int_dot(bool on);
 
 // ---- 矩阵乘：y = W x。W 为 [n_rows, n_cols] 行主序的 Q4_0 数据。

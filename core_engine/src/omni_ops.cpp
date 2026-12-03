@@ -2,6 +2,7 @@
 #include "omni/omni_ops.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <cstdio>
@@ -433,6 +434,21 @@ int g_int_dot_mode = -1;          // -1 未定 / 0 关 / 1 开
 bool g_int_dot_broken = false;    // 自检发现整数内核算错时置真
 
 }  // namespace
+
+// 内核派发计数：见 omni_ops.h 的说明。原子、无锁、恒定开销。
+namespace {
+std::atomic<uint64_t> g_kernel_calls[kKernelCount] = {{0}, {0}};
+}  // namespace
+
+uint64_t kernel_call_count(int which) {
+    if (which < 0 || which >= kKernelCount) return 0;
+    return g_kernel_calls[which].load(std::memory_order_relaxed);
+}
+
+void kernel_stats_reset() {
+    for (int i = 0; i < kKernelCount; ++i)
+        g_kernel_calls[i].store(0, std::memory_order_relaxed);
+}
 
 bool int_dot_enabled() {
     if (g_int_dot_mode < 0) {
@@ -904,9 +920,15 @@ bool omni_simd_selfcheck(std::string* detail) {
 void matmul_q4_0(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
                  const float* x, float* y) {
     // 行内严格串行；行间并行由调用方（线程池）切分。
+    //
+    // 计数：bench 用它断言"批路径真的被走过"。只有输出相等的判据抓不到
+    // "批路径退化成逐行循环但结果碰巧对"——那种情况下耗时会很好看，
+    // 而测的根本不是批处理。
 #if defined(__AVX2__)
+    g_kernel_calls[kKernelQ4Batch8].fetch_add(1, std::memory_order_relaxed);
     matmul_q4_0_8rows(w, n_rows, n_cols, x, y);
 #else
+    g_kernel_calls[kKernelQ4RowDot].fetch_add(1, std::memory_order_relaxed);
     for (int64_t r = 0; r < n_rows; ++r) {
         y[r] = vec_dot_q4_0(w + r * (n_cols / kQK), x, n_cols);
     }

@@ -184,12 +184,16 @@ def link_flags() -> list:
 
 def build_one(cc, prefix, shadow: Path, build_dir: Path, name: str, target: str, extra):
     t0 = time.time()
-    if name in TOOLS:
-        src = shadow / "tools" / (name + ".cpp")
-    else:
-        src = shadow / "core_engine" / "tests" / (name + ".cpp")
-    if not src.exists():
-        return name, False, "源码不存在: %s" % src, 0.0
+    # 源码位置：tools/ 与 core_engine/tests/ 都试，谁存在用谁。
+    # 不能"看 name 在不在 TOOLS 名单里"来决定路径 —— bench_p1 住在 tools/ 下，
+    # 但它是一份**测试**（要跑、要计 [OK]、要被 bench 审计），不是产出物。
+    # 用名单决定路径，就是又一次"依赖名单一定会漏"的隐患：新加一份 tools/bench_*.cpp
+    # 会得到一条莫名其妙的"源码不存在"，而源码明明就在那儿。
+    cands = [shadow / "tools" / (name + ".cpp"),
+             shadow / "core_engine" / "tests" / (name + ".cpp")]
+    src = next((p for p in cands if p.exists()), None)
+    if src is None:
+        return name, False, "源码不存在（找过 %s）" % " / ".join(str(p) for p in cands), 0.0
     # 必须展开成完整路径（见文件头第 2 条）
     srcs = sorted(str(p) for p in (shadow / "core_engine" / "src").glob("*.cpp"))
     exe = build_dir / (name + (".exe" if IS_WIN else ""))
