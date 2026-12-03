@@ -746,7 +746,7 @@ bool Qwen2Runner::forward_impl(int32_t token, int pos, std::vector<float>* logit
         // 并行分块：块间并行、归并按块号顺序。语义与 matmul_topk 完全相同。
         int have = 0;
         matmul_topk_parallel(out_w_.data, out_w_.dtype, vocab_size_, hidden_, xn_,
-                             topk_chunk_rows_, k, top_values, top_indices, &have, pool_);
+                             topk_chunk_rows_, k, top_values, top_indices, &have, pool_.get());
         for (int i = have; i < k; ++i) { top_values[i] = 0.0f; top_indices[i] = -1; }
     } else {
         matmul(out_w_, xn_, logits_, vocab_size_, hidden_);

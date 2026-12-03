@@ -78,7 +78,7 @@ void matmul_topk(const void* w, DType dtype, int64_t n_rows, int64_t n_cols,
 //   全量 logits + 外部 argmax：13.4~15.4 tok/s
 //   分块 top-k 单线程        ： 5.3~6.1 tok/s   ← 第一版就是这样，慢 2.4 倍
 // 归并放在最后串行做（n_block 个块，O(n_block*k)）；块号顺序保证并列语义不退。
-void void matmul_topk_parallel(const void* w, DType dtype, int64_t n_rows, int64_t n_cols,
+void matmul_topk_parallel(const void* w, DType dtype, int64_t n_rows, int64_t n_cols,
                           const float* x, int chunk_rows, int k,
                           float* top_values, int32_t* top_indices, int* top_count,
                           ThreadPool* pool);
