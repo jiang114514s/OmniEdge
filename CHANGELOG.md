@@ -2,6 +2,95 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.38] - 2026-12-06
+
+**CI 第一次真的全绿。** 五个 job（python / cpp / cli / parity / jni-hostcheck）全部
+success，commit `f1bc59e`。在此之前，仓库里 52 次 CI 运行**一次都没绿过**。
+
+这一版本身只改了一行 yml，但它背后是三次真实的失败与定位过程。记下来，因为
+「CI 红着但没人看」比「没有 CI」更危险 —— 红久了大家就学会忽略它。
+
+### 为什么 CI 一直红（三个独立原因，全在 Linux 侧）
+
+**第一处：`std::find` 少了 `#include <algorithm>`**
+
+`core_engine/tests/test_kernel_correctness.cpp` 用了 `std::find`（第 493 行），
+但头文件里只 include 了 `<cmath> / <cstdint> / <cstdio> / <cstring> / <string> / <vector>`。
+
+Windows 上编得过，因为 `<algorithm>` 被别的头间接带进来了；Linux/g++ 直接报
+`error: 'find' is not a member of 'std'; did you mean 'bind'?`，cpp job exit 2。
+
+这类 bug 的教训是具体的：**「在我机器上能编过」不是证据**。间接包含是编译器实现细节，
+不属于标准保证的行为。
+
+**第二处：`scripts/dry_run_release.py` 把 git 路径写死成本机路径**
+
+```python
+git = "C:/Users/Administrator/.qoder-cn/bin/git/cmd/git.exe"
+```
+
+CI 的 ubuntu-latest 上这个路径不存在，`subprocess.run` 抛 `FileNotFoundError`，
+dry-run 退出码非 0，于是 `test_release_version_logic_never_goes_backwards` 必挂。
+
+而且就算路径对了也还有第二层问题：CI 是**干净检出、一个 tag 都没有**，
+原来那句 `check("VERSION 有对应的本地 tag", "v"+ver in local, True)` 必然 False。
+
+现在改成：PATH 优先 → 再试常见的几个安装位置 → 拿不到 tag 列表时打印
+`[SKIP] ... 无法校验，不代表不一致` 并**不判失败**。
+发行逻辑本身（`parse` / `derive_dev` / `DEV_PER_OFFICIAL`）与 git 无关，仍是硬校验 ——
+不能因为环境缺 git 就把真正重要的那几条也一起放过。
+
+**第三处：cpp job 里有个从来没跑成过的步骤**
+
+```yaml
+- name: C++ 与 numpy 参考实现比对（迷你模型）
+  run: ./build/test_forward models/tiny.omniex 1 2 3
+```
+
+`test_forward` **不在** CMakeLists 的六个 target 里，它由 parity job 单独用 g++
+编译。所以这一步在 cpp job 里每一次都必然 `exit code 127`（命令未找到）。
+
+它从来没验证过任何东西。删掉它不是「让 CI 变绿」，是删掉一个假闸门 ——
+真正的比对留在 parity job，一直是在跑的，也一直是绿的。
+
+删完做了一次闭环核对：cpp job 现在跑的六个二进制与 CMakeLists 的六个 target
+一一对应（`test_ops` / `test_kernel_correctness` / `test_exp_accuracy` /
+`test_lmhead_topk` / `test_prefill_parity` / `test_hybrid`），不多不少；
+模型生成步骤排在两个需要模型的测试之前。
+
+### 定位手法：日志拿不到时怎么办
+
+GitHub 的 job log 下载端点对本次 token 返回鉴权失败（日志归档存储
+的鉴权问题，不是 token 权限问题 —— 同一个 token 调 `/user`、`/repos`、创建 release
+全都正常）。annotation 只给 `Process completed with exit code 1/2`，没有具体错误。
+
+于是加了一个临时 `diag.yml`，让 CI 自己把错误行用 `::error::` 写进 annotation，
+再通过 `/check-runs/{id}/annotations` 读回来。三次迭代：
+
+1. 第一次贴最后 60 行 —— 结果全是通过的测试，白跑一趟；
+2. 第二次改成只贴 `Traceback` 前后 —— 抓到了 python job 的失败点；
+3. 第三次针对 cmake，只 `grep 'error:'` —— 抓到了 cpp job 的 `<algorithm>` 缺失。
+
+`diag.yml` 用完已删除，不在仓库里留痕。
+
+### 验证
+
+在删除所有 tag 的独立克隆里跑全套（真正模拟 CI 的干净检出）：
+
+```
+44/44 通过
+[selftest] 干净
+```
+
+CI 侧：`f1bc59e` → 五个 job 全 success。
+
+## [0.11.0-dev.37] - 2026-12-06
+
+修掉 CI 在 Linux / 干净检出上必挂的两处（上面第一处与第二处）。
+`<algorithm>` 补齐；`dry_run_release.py` 的 git 路径改为自适应，无 tag 时明确 SKIP。
+
+这一版之后 python job 转绿，cpp job 还剩 `exit code 127`（第三处），留给 dev.38。
+
 ## [0.11.0-dev.36] - 2026-12-06
 
 发布仍缺 token。这一轮把「目标到底做完了没有」变成一条可重复执行的命令，
