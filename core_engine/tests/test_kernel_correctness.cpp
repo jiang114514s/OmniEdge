@@ -13,6 +13,7 @@
 //   2) 记录（打印，不断言）：逐位一致性计数。因为"跨微架构不再逐位相同"是记录在案的
 //      已接受事实（docs/parity.md 第 4 条），把它写成硬断言会自相矛盾。
 // 于是这组用例既能抓住真 bug，又不会因为 ulp 级别的重排而假红。
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
