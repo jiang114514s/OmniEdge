@@ -127,14 +127,55 @@ def main() -> int:
     all_ok &= check("策略是 10", R.DEV_PER_OFFICIAL, 10)
 
     print("\n=== 5. 本地真实状态（不联网）===\n")
+    import shutil
     import subprocess
-    git = "C:/Users/Administrator/.qoder-cn/bin/git/cmd/git.exe"
-    local = subprocess.run([git, "tag", "--list"], cwd=str(ROOT),
-                           capture_output=True, text=True).stdout.split()
-    print(f"  本地 tag: {sorted(local)}")
+
+    # git 的路径不能写死。原来这里是
+    #   git = "C:/Users/Administrator/.qoder-cn/bin/git/cmd/git.exe"
+    # 那台开发机上能跑，但 CI（ubuntu-latest 干净检出）里这个路径不存在，
+    # subprocess 直接抛 FileNotFoundError —— 整个 dry-run 退出码非 0，
+    # 于是 test_release_version_logic_never_goes_backwards 在 CI 上必挂。
+    #
+    # CI 是**干净检出，没有任何 tag**。所以这里要区分两件事：
+    #   * 拿得到 tag 列表 -> 校验 VERSION 与 tag 一致（开发机语义）
+    #   * 拿不到（没 git / 没 tag / 不是仓库）-> 明确 SKIP，不算失败
+    # 发行逻辑本身（上面 1~4 节）与 git 无关，那部分永远是硬校验。
+    # 先看 PATH（CI 与大多数环境），再试几个常见安装位置（本机 git 不在 PATH）。
+    git = shutil.which("git")
+    if not git:
+        for cand in (
+            r"C:\Users\Administrator\.qoder-cn\bin\git\cmd\git.exe",
+            r"C:\Program Files\Git\cmd\git.exe",
+            "/usr/bin/git",
+        ):
+            if pathlib.Path(cand).exists():
+                git = cand
+                break
+    git = git or "git"
+    local: list[str] = []
+    git_ok = False
+    try:
+        r = subprocess.run([git, "tag", "--list"], cwd=str(ROOT),
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            local = r.stdout.split()
+            git_ok = True
+    except (OSError, subprocess.SubprocessError):
+        git_ok = False
+
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     print(f"  VERSION : {ver}")
-    all_ok &= check("VERSION 有对应的本地 tag", "v" + ver in local, True)
+    if git_ok and local:
+        print(f"  本地 tag: {sorted(local)}")
+        all_ok &= check("VERSION 有对应的本地 tag", "v" + ver in local, True)
+    else:
+        # 干净检出（CI）或没有 git：tag 一致性无从校验，如实说明并跳过。
+        # 「跳过」必须打印出来 —— 静默跳过比没有检查更危险。
+        print(f"  本地 tag: [SKIP] 拿不到 git tag "
+              f"({'不是 git 仓库' if not git_ok else '仓库里没有任何 tag'}，"
+              f"CI 干净检出属于这一类)")
+        print(f"            VERSION 与 tag 的一致性在这里无法校验，"
+              f"不代表不一致")
 
     # 本地有 12 个 dev 但线上 release 列表为空（从未发布）。
     # 这意味着 suggest_next 会返回 v0.1.0 —— 与 VERSION 里的 0.11.0 不一致。

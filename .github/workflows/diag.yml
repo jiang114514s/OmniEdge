@@ -1,11 +1,10 @@
 name: diag
 
-# 临时诊断 workflow：把 run_all.py 的失败点精确抓出来。
+# 临时诊断 workflow：抓 cpp job（cmake）的真实失败原因。
 #
-# 为什么需要它：GitHub 的 job log 下载端点对本次 token 返回
-# AuthenticationFailed（日志归档存储的鉴权问题），annotation 默认只给
-# "exit code 1"。第一次试的时候贴了最后 60 行 —— 结果全是通过的测试。
-# 这次改成只贴 FAIL / Traceback / 断言附近的行，并带上行号。
+# 为什么需要它：job log 下载端点对本次 token 返回 AuthenticationFailed，
+# annotation 只给 "exit code 2"。python job 的失败已经用同样手法定位并修好
+# （dry_run_release.py 里写死的 git 路径 + CI 无 tag）。
 #
 # 用完即删。
 
@@ -20,38 +19,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install numpy
-      - name: 生成迷你模型
-        run: |
-          python converter/tests/make_tiny_model.py
-          python converter/convert.py --model converter/tests/tiny_qwen \
-            --out models/tiny.omniex --backend reference
-          python converter/verify_omniex.py models/tiny.omniex --check-sha
-      - name: 定位失败点
+      - name: 跑 cmake 并把错误贴进 annotation
         run: |
           set +e
-          python tests/run_all.py > /tmp/out.txt 2>&1
-          rc=$?
-          echo "run_all exit=$rc"
-          echo "total lines: $(wc -l < /tmp/out.txt)"
-          echo "---- FAIL summary ----"
-          grep -n -E "失败|FAIL" /tmp/out.txt | head -20
-          echo "---- traceback context ----"
-          # 找到 Traceback 所在行，打印它前后各 25 行
-          tb=$(grep -n "Traceback" /tmp/out.txt | head -1 | cut -d: -f1)
-          if [ -n "$tb" ]; then
-            start=$((tb > 5 ? tb - 5 : 1))
-            end=$((tb + 30))
-            sed -n "${start},${end}p" /tmp/out.txt | while IFS= read -r line; do
-              echo "::error::$line"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine > /tmp/cm.txt 2>&1
+          rc1=$?
+          echo "configure exit=$rc1"
+          if [ $rc1 -ne 0 ]; then
+            grep -n -E "Error|error|CMake Error" /tmp/cm.txt | head -20 | while IFS= read -r l; do
+              echo "::error::configure: $l"
             done
-          else
-            # 没有 traceback，就贴全部 FAIL 行及其后 6 行
-            grep -n -A6 -E "^\s*(FAIL|失败|AssertionError)" /tmp/out.txt | head -60 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
+            tail -40 /tmp/cm.txt | while IFS= read -r l; do echo "::error::cmake-tail: $l"; done
+            exit 1
           fi
-          exit $rc
+          cmake --build build -j > /tmp/bd.txt 2>&1
+          rc2=$?
+          echo "build exit=$rc2"
+          if [ $rc2 -ne 0 ]; then
+            grep -n -E "error:|Error" /tmp/bd.txt | head -25 | while IFS= read -r l; do
+              echo "::error::build: $l"
+            done
+            tail -40 /tmp/bd.txt | while IFS= read -r l; do echo "::error::build-tail: $l"; done
+            exit 1
+          fi
+          echo "build ok"
