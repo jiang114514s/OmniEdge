@@ -76,9 +76,6 @@ jobs:
         run: ./build/test_lmhead_topk models/tiny.omniex
       - name: 批量 prefill 与逐 token 的一致性
         run: ./build/test_prefill_parity models/tiny.omniex 1 2 3
-      - name: C++ 与 numpy 参考实现比对（迷你模型）
-        # 这条只验"两边一致"，不验"语义正确"：C++ 与 numpy 同时错时它照样绿（见 docs/parity.md）。
-        run: ./build/test_forward models/tiny.omniex 1 2 3
       - name: CPU/Vulkan 混合调度（mock 后端，不需要 GPU）
         run: ./build/test_hybrid
       - name: 构建 omni_cli（跨语言 parity 要用）
