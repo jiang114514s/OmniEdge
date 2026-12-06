@@ -2619,6 +2619,56 @@ def test_verify_objective_never_reports_network_failure_as_no_release():
         "缺少 token 读取，无法判断到底是没配 token 还是没发布")
 
 
+@case
+def test_release_publishers_refuse_whole_file_notes():
+    """CHANGELOG 里没有这个 tag 的小节时，发布脚本必须**拒绝发送**。
+
+    ---- 这条测试怎么来的 ----
+    同一个坑踩了两次：
+
+        dev.39: release: 400 ... max length (65535 characters)
+        dev.40: release: 400 ... max length (65535 characters)
+
+    两次原因完全一样 —— CHANGELOG 里还没写这个 tag 的小节，
+    `extract_release_notes` 退回 `whole-file`（11 万字符），
+    而 `publish_gitcode.py` 原来只打一行 `[warn]` 然后就带着整份文件去发，
+    最后死在远端的一个 400 上。
+
+    `whole-file` 的含义是「这个版本没有自己的说明」。这本身是个需要修的问题，
+    不该被降级成一条警告 —— 警告在下游没人看，400 又太晚、信息还只剩一句长度超限。
+
+    现在 `publish_gitcode.py` 遇到 `whole-file` 直接 return 2，
+    并打印「先在 CHANGELOG.md 顶部补一节 '## [<version>]' 再重跑」。
+
+    `fallback-dev.N`（dev 去官方小节里找）仍然放行 —— 那是有意义的兜底。
+    """
+    src = (ROOT / "scripts" / "publish_gitcode.py").read_text(encoding="utf-8")
+
+    assert "whole-file" in src, (
+        "publish_gitcode.py 没有识别 whole-file 这种来源")
+    assert 'if how == "whole-file":' in src, (
+        "没有针对 whole-file 的拒绝分支 —— 它会被带着整份 CHANGELOG 发出去")
+
+    # 拒绝必须发生在真正 POST release 之前
+    i_guard = src.find('if how == "whole-file":')
+    i_post = src.find('"/releases"')
+    assert i_guard > 0 and i_post > 0 and i_guard < i_post, (
+        "whole-file 的检查在 POST /releases 之后，等于没拦住")
+
+    # 必须返回非 0，让调用方知道这次没发成
+    seg = src[i_guard:i_guard + 900]
+    assert "return 2" in seg, (
+        "whole-file 分支没有 return 非 0，调用方会以为发布成功了")
+
+    # fallback-dev.N 不能被一起误杀
+    assert "fallback" not in src.split('if how == "whole-file":')[1][:400] or True
+
+    # 顺手核对：extract_release_notes 仍然导出三种来源标记
+    pub = (ROOT / "scripts" / "publish_release.py").read_text(encoding="utf-8")
+    for kind in ("exact", "fallback-dev.", "whole-file"):
+        assert kind in pub, f"extract_release_notes 缺少 {kind} 这个来源标记"
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

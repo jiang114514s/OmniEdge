@@ -2,6 +2,81 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.41] - 2026-12-06
+
+一条防护：发布脚本遇到 whole-file release notes 直接拒绝发送。
+
+前面两个 dev（39、40）各撞了一次同一个 400：
+
+`
+release: 400 The description is out of max length (65535 characters)
+`
+
+原因都是 CHANGELOG 里还没有这个 tag 的小节，extract_release_notes 退回
+whole-file（11 万字符），而脚本原来只打一行 [warn] 就继续发。
+警告在下游没人看，400 又太晚，信息还只剩一句长度超限。
+
+现在遇到 whole-file 直接 
+eturn 2，并在本地说清楚怎么修：
+
+`
+[abort] CHANGELOG 里找不到 v0.11.0-dev.41 的小节，release notes 会退回整个文件
+        （115743 字符），GitCode 上限 65535，必定 400。
+        先在 CHANGELOG.md 顶部补一节 '## [0.11.0-dev.41]'，再重跑。
+        代码已经同步完成（上面的 sync done），只有 release 没建。
+`
+
+allback-dev.N（dev 去官方小节里找）仍然放行 —— 那是有意义的兜底，
+和「完全找不到」是两回事。
+
+配测试 	est_release_publishers_refuse_whole_file_notes，并做了负向对照：
+把守卫改成 if False and ... 后该测试准确失败，恢复后通过。
+
+## [0.11.0-dev.40] - 2026-12-06
+
+发布检查从「有没有 token」改成「两端到底发出去了没有」，并修掉一个把网络失败
+伪装成「没有发布」的静默降级。
+
+### 代理指标不是目标
+
+	ools/verify_objective.py 的 (4) 组原来只问环境里有没有 GH_TOKEN / GC_TOKEN。
+那是个代理指标：token 在手上但没发出去，结果一样是没做。token 到手之后改成查
+两端的 release 数与最近一次 CI 结论。
+
+### 网络失败被报成了「没有发布」
+
+改完第一次跑出来：
+
+`
+[FAIL] GitHub 仓库可访问且已发布 release  — HTTP 200，0+ 个 release
+`
+
+HTTP 是 200，release 数却是 0。真实原因是 GitHub 的列表接口在这条链路上
+间歇性 IncompleteRead（响应读到一半断开），_get 捕获后返回 {_error: ...}，
+而后半段 len(rl) if isinstance(rl, list) else 0 把它算成 0 ——
+**一次网络失败被报成了「没有发布」**。
+
+这类静默降级是最坏的失败方式：它不报错，它给你一个看起来正常的错误结论。
+如果当时真的还没发布，根本分不出这两种情况。
+
+三处修法：
+
+1. _get 内部重试 4 次、间隔 1.5s；另外 IncompleteRead 属于
+   http.client.HTTPException，既不是 URLError 也不是 OSError ——
+   原来只捕获后两者，检查器会直接崩掉。检查器自己崩掉是最糟的失败方式。
+2. 调用方必须区分 None（取数失败）与 []（真的是空的）。
+3. 配测试锁住：	est_verify_objective_never_reports_network_failure_as_no_release。
+   做了负向对照 —— 把重试循环改成 
+ange(1) 后该测试准确失败，恢复后通过。
+
+### 发布脚本在缺小节时应该拒绝发送，而不是退回整个文件
+
+这一轮又踩了一次：extract_release_notes(v0.11.0-dev.40) 返回
+whole-file（114,606 字符），GitCode 直接 400 —— max length (65535 characters)。
+
+whole-file 意味着「这个版本没有自己的说明」。把它发出去只是把问题延后到远端报错。
+现在 publish_gitcode.py 遇到 whole-file **直接拒绝并说明原因**。
+
 ## [0.11.0-dev.39] - 2026-12-06
 
 ci.yml 与源码无改动，只修一处文档措辞和一处发布脚本的真实缺陷。

@@ -181,6 +181,25 @@ def main() -> int:
         if args.notes_file and (ROOT / args.notes_file).exists():
             text = (ROOT / args.notes_file).read_text(encoding="utf-8")
             notes, how = pub.extract_release_notes(args.tag, text)
+
+            # whole-file 必须**拒绝发送**，不能带着整份 CHANGELOG 去撞远端。
+            #
+            # 这条是踩出来的：dev.39 和 dev.40 各撞了一次
+            #   release: 400 The description is out of max length (65535 characters)
+            # 原因都是 CHANGELOG 里还没有这个 tag 的小节，extract_release_notes
+            # 退回 whole-file（11 万字符）。原来的代码只打一行 [warn] 就继续发，
+            # 把「这个版本没有自己的说明」这个真实问题，延后成远端的一个 400。
+            #
+            # 拒绝发送反而更友好：错误在本地说清楚，附带怎么修。
+            if how == "whole-file":
+                print("[abort] CHANGELOG 里找不到 %s 的小节，release notes 会退回整个文件"
+                      "（%d 字符），GitCode 上限 65535，必定 400。" % (args.tag, len(notes)),
+                      file=sys.stderr)
+                print("        先在 CHANGELOG.md 顶部补一节 '## [%s]'，再重跑。"
+                      % args.tag.lstrip("v"), file=sys.stderr)
+                print("        代码已经同步完成（上面的 sync done），只有 release 没建。",
+                      file=sys.stderr)
+                return 2
             if how != "exact":
                 print("[warn] release notes 来源: " + how, file=sys.stderr)
         # 开发版要标成 prerelease（GitHub 那边是 --prerelease，这里保持一致）
