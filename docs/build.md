@@ -80,7 +80,7 @@ $ZIG c++ -target x86_64-windows-gnu -std=c++17 -O2 -ffp-contract=off -fno-fast-m
 全部通过（0 个失败）    # 共 19 条
 ```
 
-`test_hybrid` 是另一份（29 条），覆盖分片边界、零拷贝与上传两条权重路径、自动标定、失败回退，
+`test_hybrid` 是另一份（28 条），覆盖分片边界、零拷贝与上传两条权重路径、自动标定、失败回退，
 以及 host 指针对齐的算术（`align_host_import`）：
 
 ```bash
@@ -89,13 +89,21 @@ $ZIG c++ -target x86_64-windows-gnu -std=c++17 -O2 -mavx2 -mfma -ffp-contract=of
     -o build/test_hybrid.exe && ./build/test_hybrid.exe
 ```
 
-跨语言对齐（`test_forward` vs `converter/omni_ref.py`，同一份 `models/tiny.omniex`，token = 1,2,3）：
+跨语言对齐（`converter/omni_ref.py` 的 numpy 参考前向，同一份 `models/tiny.omniex`，token = 1,2,3）：
 
 ```
-logits n=128
-max |cpp - numpy| = 5.127e-07
-mean |diff|       = 2.700e-07
+$ python tests/run_all.py
+== test_cpp_parity_if_binary_present
+    C++ vs numpy: max |diff| = 5.243e-07（test_forward.exe，avx2 构建）
 ```
+
+> **注意这条数字现在由谁打印**：`build/test_forward` 自己**不再输出** `max|cpp-numpy|`
+> （它只打 6 条 `[CHECK-SITES]` 和一行 `LOGITS 128` 加 128 个浮点值），比对逻辑搬到了
+> `tests/run_all.py` 的 `test_cpp_parity_if_binary_present` 用例里，判据是 `< 1e-4`。
+> 原文档这里贴的 `max |cpp - numpy| = 5.127e-07 / mean = 2.700e-07` 是**旧命令的旧输出**：
+> 一是 `test_forward` 已不打印这两行，二是 `tiny.omniex` 重生成过，当前实测是
+> **`5.243e-07`（mean 2.566e-07）**（2026-12-03 复核；mean 由 `omni_ref` 侧脚本统计，
+> run_all 只打印 max，别把两个来源混成一条命令的输出）。
 
 这个量级就是"同一套浮点语义"该有的样子（fp32 累加顺序一致 → 只剩最后几位舍入差异）。
 ## 桌面命令行：不装 Android / 不装 Python 也能跑推理

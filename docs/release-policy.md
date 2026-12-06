@@ -62,3 +62,89 @@ python scripts/release.py status     # 看当前计数
   "q4 embed 不提速"这类必须留证据的负结果）。
 - 正式版门槛是"10 个 dev + CI 绿"，是为了避免把半成品当里程碑（v0.6.0 的 CI 红就是这么来的）。
 - 删除失败的 dev，是为了不让仓库里堆着一堆"看起来能装、其实编不过"的标签。
+
+### 「全部通过」与「没有任何记录」不是一回事
+
+`cmd_official()` 有两条 CI 判据。它们的核心区别在于：
+
+| 情形 | 语义 | 处理 |
+|---|---|---|
+| 查到本轮所有 dev 的 CI，都是 success | **正面证据** | 放行，可以写「全部 success」 |
+| 查到一部分，有的不是 success | 有失败 | 拒绝 |
+| 查到一部分，其余查不到 | 记录不全 | **拒绝**（先确认 CI 在跑） |
+| 一条都查不到 | **证据缺失** | 打印警告，不声称全绿，仍发布 |
+
+最后一条为什么仍然发布：本地闸门（`local_tests()`）已经过了，
+而且首次发布本来就不可能有历史 CI 记录 —— 卡在这里会让仓库永远发不出第一版。
+
+但**绝对不能把「没有记录」说成「全部通过」**。原先的代码在空列表下会打印
+「CI 检查：本轮 10 个 dev 全部 success」，一个都没查过却说全绿，
+这正是本仓库反复在修的那类问题（判据写在文档里，代码里那条判断等于没查）。
+
+已修正为：无记录时明确打印
+「一条都没查到……但**不能声称 CI 全绿**」，并把它写成测试
+`test_official_gate_distinguishes_all_green_from_no_ci_records`，带负对照。
+
+
+## 首次发布 runbook（token 到位后照做）
+
+当前状态：本地全部条件已满足，**只缺凭证**。
+`tools/verify_objective.py` 的输出是「达成 17 项，未达成 1 项：发布（缺 token）」。
+
+### 一条命令
+
+```bash
+GH_TOKEN=<github_pat> GC_TOKEN=<gitcode_pat> python scripts/release.py official
+```
+
+### 它会依次做什么
+
+| 步骤 | 行为 | 失败时 |
+|---|---|---|
+| 1 | `local_tests()` 跑 C++ 单测 + 混合调度 + `run_all.py` | 拒绝，不推任何东西 |
+| 2 | 检查本轮 10 个 dev tag 是否齐备 | 拒绝 |
+| 3 | CI 判据一：最新 commit 必须 success | 拒绝 |
+| 4 | CI 判据二：本轮每个 dev 的 CI 必须 success | 见下 |
+| 5 | 打 `v0.11.0` tag 并推到 GitHub | 报错，不留半成品 |
+| 6 | 用 `extract_release_notes` 切出 `v0.11.0` 段落作 release notes | 回退时告警 |
+| 7 | 同步到 GitCode（含 tag 与 release） | 报错 |
+
+### 第一次发布特有的两件事
+
+**仓库不存在会自动创建。** `publish_release.py` 在 GitHub 返回 404 时
+走 `POST /user/repos` 建库；403 会如实报错，不吞。
+
+**不会有任何 CI 记录。** 因为此前从未 push 过，也就从未触发过 Actions。
+CI 判据一在 `workflow_runs` 为空时**跳过**检查（不打印结论），
+所以不会死锁。判据二在一条记录都查不到时会打印：
+
+```
+警告：本轮 N 个 dev 的 CI 记录一条都没查到（仓库可能刚建、
+Actions 未启用或配额用尽）。本地闸门已过，继续发布，
+但**不能声称 CI 全绿**。
+```
+
+**看到这句是正常的。** 它说的是实话：一个都没查过，所以不说「全绿」。
+发布后 Actions 会开始跑，从那以后的 dev 就都有 CI 记录了。
+
+### push 之后要确认的事
+
+```bash
+# 1) Actions 有没有真的触发
+GH_TOKEN=... python scripts/release.py ci-status
+
+# 2) release notes 是不是 v0.11.0 那一段（不是整个 CHANGELOG）
+#    GitHub 页面上看，应为约 4,000 字符而不是 98,000
+```
+
+`release_notes_file()` 已把 notes 从 98,293 字符切到 3,990 字符。
+如果看到整个 CHANGELOG，说明 `extract_release_notes` 回退了，
+它会在 stderr 打出 `how=fallback-*`。
+
+### 发布之后
+
+按 `10 dev → 正式版` 的循环，下一个正式版是 `v0.12.0`，需要
+dev.37 … dev.46 这 10 个。`v0.11.0-dev.36` 已经是下一轮的起点。
+
+保留策略：正式版永久保留；dev 只留最近 3 个。
+

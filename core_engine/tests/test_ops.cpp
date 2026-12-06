@@ -221,6 +221,69 @@ int main() {
               "Arena 对齐分配");
     }
 
+    // ---- 8. RoPE 查表 vs 现算：必须逐位相同
+    //
+    // 这条不是"误差够小"就算过 —— 查表版把 pow/cos/sin 提到循环外，
+    // 目的是省掉重复计算。如果它连数值都变了，那它就不是优化而是改语义。
+    // 所以这里比的是 ::memcmp 意义的逐位相等，容差 0。
+    {
+        const int64_t head_dim = 64;
+        const int64_t max_pos = 64;
+        const int64_t half = head_dim / 2;
+        const float theta = 1000000.0f;
+
+        std::vector<float> ct(static_cast<size_t>(max_pos * half));
+        std::vector<float> st(static_cast<size_t>(max_pos * half));
+        omni::rope_precompute(head_dim, max_pos, theta, ct.data(), st.data());
+
+        // 先确认表本身与直接算的值一致（单点校验，防止表整体错位）
+        bool tab_ok = true;
+        for (int64_t p : {int64_t(0), int64_t(1), int64_t(7), int64_t(63)}) {
+            for (int64_t i : {int64_t(0), int64_t(1), int64_t(15), int64_t(31)}) {
+                const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                const float ang = static_cast<float>(p) * freq;
+                if (ct[(size_t)(p * half + i)] != std::cos(ang)) tab_ok = false;
+                if (st[(size_t)(p * half + i)] != std::sin(ang)) tab_ok = false;
+            }
+        }
+        check(tab_ok, "rope_precompute 表与现算逐位相同");
+
+        // 再确认 rope_apply_table 与 rope_apply 输出逐位相同
+        const int64_t n_head = 14, n_kv_head = 2;
+        std::vector<float> q_ref(static_cast<size_t>(n_head * head_dim));
+        std::vector<float> k_ref(static_cast<size_t>(n_kv_head * head_dim));
+        std::vector<float> q_tab = q_ref, k_tab = k_ref;
+        for (size_t i = 0; i < q_ref.size(); ++i) q_ref[i] = std::sin(0.11f * static_cast<float>(i)) * 1.7f;
+        for (size_t i = 0; i < k_ref.size(); ++i) k_ref[i] = std::cos(0.07f * static_cast<float>(i)) * 0.9f;
+        q_tab = q_ref;
+        k_tab = k_ref;
+
+        bool bitwise_ok = true;
+        int64_t mismatch_pos = -1;
+        for (int64_t pos = 0; pos < max_pos; ++pos) {
+            q_ref = q_tab; k_ref = k_tab;
+            std::vector<float> qa = q_tab, ka = k_tab;
+            omni::rope_apply(qa.data(), ka.data(), n_head, n_kv_head, head_dim,
+                             static_cast<int>(pos), theta);
+
+            std::vector<float> qb = q_tab, kb = k_tab;
+            omni::rope_apply_table(qb.data(), kb.data(), n_head, n_kv_head, head_dim,
+                                   static_cast<int>(pos), ct.data(), st.data());
+
+            if (std::memcmp(qa.data(), qb.data(), qa.size() * sizeof(float)) != 0 ||
+                std::memcmp(ka.data(), kb.data(), ka.size() * sizeof(float)) != 0) {
+                bitwise_ok = false;
+                mismatch_pos = pos;
+                break;
+            }
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%s", bitwise_ok ? "64 个位置全一致" : "首个不一致位置已记录");
+        check(bitwise_ok, "rope_apply_table == rope_apply（逐位）", buf);
+        if (!bitwise_ok) std::printf("         首个不一致 pos=%lld\n",
+                                     static_cast<long long>(mismatch_pos));
+    }
+
     std::printf("\n[CHECK-SITES] %d  ([OK] %d / [FAIL] %d / [SKIP] %d)\n",
                 g_sites, g_ok, g_fail, g_skip);
     if (g_skip > 0) {

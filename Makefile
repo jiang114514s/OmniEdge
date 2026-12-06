@@ -1,5 +1,5 @@
 # OmniEdge 常用命令
-.PHONY: help convert tiny selftest test assets cli cpp-test android clean
+.PHONY: help convert tiny selftest test assets cli cpp-test jni-check android clean
 
 help:
 	@echo "make tiny       - 生成迷你模型并转换+校验（无需联网）"
@@ -31,6 +31,7 @@ cpp-test:
 	cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine
 	cmake --build build -j
 	./build/test_ops
+	./build/test_hybrid
 
 jni-check:
 	g++ -std=c++17 -c -Itools/hostcheck -Icore_engine/include \

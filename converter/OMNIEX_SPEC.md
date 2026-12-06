@@ -1,6 +1,6 @@
 # `.omniex` v1 二进制格式规范
 
-> 状态：**稳定（v1）**。破坏性变更必须升 major，并在 `docs/format-changelog.md` 记录。
+> 状态：**稳定（v1）**。破坏性变更必须升 major，并在 [`docs/format-changelog.md`](../docs/format-changelog.md) 记录。
 > 所有多字节整数为**小端**；所有偏移相对文件起点；所有 payload 张量起点 **64 字节对齐**。
 
 ## 1. 总体布局

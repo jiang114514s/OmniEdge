@@ -186,13 +186,59 @@ def cmd_status() -> int:
     return 0
 
 
-def suggest_next(official: list) -> str:
+def local_version() -> str:
+    """读本地 VERSION 文件（如 "0.11.0-dev.12"），转成 tag 形式 "v0.11.0-dev.12"。
+
+    为什么需要它：见 suggest_next 的注释 —— 只靠线上 release 列表推版本号，
+    在"本地已经走了很多 dev、但线上一个 release 都没发"的情况下会**倒退**。
+    """
+    try:
+        v = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if not v:
+        return ""
+    return v if v.startswith("v") else ("v" + v)
+
+
+def suggest_next(official: list, include_local: bool = True) -> str:
+    """推出下一个正式版号（e.g. "v0.11.0"）。
+
+    **这里有一个真实踩过的坑，必须写清楚。**
+
+    原实现只看线上 release 列表：`official` 为空就返回 "v0.1.0"。
+    但本项目的实际状态是"本地 VERSION 已经走到 0.11.0-dev.12，
+    而线上一个 release 都还没发"。于是首次发布会算出 v0.1.0-dev.1 ——
+    **版本号从 0.11 倒退到 0.1**，而且 tag 一旦推上去就很难收回。
+
+    所以现在把**本地 VERSION 也当成输入**，取两者里更高的那个：
+
+        online_top = 线上最高正式版的下一档（或 v0.1.0）
+        local_base = 本地 VERSION 去掉 -dev.N 的基版本
+        return max(online_top, local_base)
+
+    副作用是：本地计数器只会让版本号往前走，不会往回退。
+    这正是想要的 —— VERSION 是"我们已经做到哪一步"的记录，
+    线上 release 是"发布到哪一步"的记录，两者取 max 才不会自相矛盾。
+
+    `include_local=False` 保留原语义，给需要纯线上视角的场景（测试）用。
+    """
     parsed = [parse(r["tag_name"]) for r in official]
     parsed = [p for p in parsed if p]
-    if not parsed:
-        return "v0.1.0"
-    top = max(parsed, key=lambda p: (p["major"], p["minor"], p["patch"]))
-    return "v%d.%d.0" % (top["major"], top["minor"] + 1)
+    if parsed:
+        top = max(parsed, key=lambda p: (p["major"], p["minor"], p["patch"]))
+        online = (top["major"], top["minor"] + 1, 0)
+    else:
+        online = (0, 1, 0)
+
+    if include_local:
+        lv = parse(local_version())
+        if lv:
+            local_base = (lv["major"], lv["minor"], 0)
+            if local_base > online:
+                return "v%d.%d.0" % (local_base[0], local_base[1])
+
+    return "v%d.%d.0" % (online[0], online[1])
 
 
 def cmd_dev() -> int:
@@ -231,10 +277,37 @@ def cmd_dev() -> int:
         subprocess.call([sys.executable, str(ROOT / "scripts" / "publish_gitcode.py"),
                          "--owner", os.environ.get("GC_OWNER", owner()),
                          "--repo", REPO, "--tag", tag,
-                         "--title", "%s (dev)" % tag, "--notes-file", "CHANGELOG.md"],
+                         "--title", "%s (dev)" % tag, "--notes-file", release_notes_file(tag)],
                         env=env)
     print("dev 发布完成:", tag, "(本地计数器已写入 VERSION)")
     return 0
+
+
+def release_notes_file(tag: str) -> str:
+    """把**这一个版本**的 release notes 写成临时文件，返回路径。
+
+    为什么要单独写文件：gh 和 publish_gitcode 都吃 --notes-file，
+    而原来这里直接传的是 CHANGELOG.md 整个文件 —— 98 KB 全塞进 release 页面，
+    读者找不到这个版本改了什么。
+
+    为什么是薄封装而不是自己切：
+    切分逻辑已经有一份了（publish_release.extract_release_notes），
+    而且那份处理了三个坑（正式版无专门条目时回退到最大 dev 段、
+    dev 编号前缀不串号、找不到时带告警回退全文）。
+    这里再写一遍就是第四次复制同一逻辑 —— 测试
+    	est_release_notes_extraction_handles_official_version 明确禁止这件事。
+    """
+    from publish_release import extract_release_notes
+
+    body, how = extract_release_notes(tag)
+    if how != "exact":
+        print("警告: %s 没有专门的 release notes 段落（how=%s），已回退" % (tag, how))
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="omniedge-notes-", suffix=".md")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(body.rstrip() + "\n")
+    print("release notes: %s -> %d 字符（how=%s）" % (tag, len(body), how))
+    return path
 
 
 def cmd_official() -> int:
@@ -271,24 +344,52 @@ def cmd_official() -> int:
     if st != 200:
         print("拉取 CI 记录失败（%s），拒绝发正式版" % st, file=sys.stderr)
         return 1
+    all_runs = runs.get("workflow_runs", [])
     run_state = {}
-    for w in runs.get("workflow_runs", []):
+    for w in all_runs:
         sha = w.get("head_sha", "")
         concl = w.get("conclusion")
         # 同一个 commit 可能有多条：只要有一条不是 success 就记下来
         if sha and concl not in ("success", "skipped"):
             run_state[sha] = concl or w.get("status")
     bad = []
+    checked = 0          # 真的查到 CI 记录的 dev 个数
     for r in devs:
         st2, ref = gh("GET", "/repos/%s/%s/git/ref/tags/%s" % (owner(), REPO, r["tag_name"]))
         sha = (ref.get("object") or {}).get("sha") if st2 == 200 else None
-        if sha and sha in run_state:
+        if sha is None:
+            continue
+        # 这个 sha 有没有出现在任何一条 workflow_run 里
+        seen = any(w.get("head_sha") == sha for w in all_runs)
+        if seen:
+            checked += 1
+        if sha in run_state:
             bad.append("%s(%s)" % (r["tag_name"], run_state[sha]))
     if bad:
         print("以下 dev 的 CI 不是全绿：%s —— 先 prune 再发正式版" % ", ".join(bad),
               file=sys.stderr)
         return 1
-    print("CI 检查：最新 commit + 本轮 %d 个 dev 全部 success" % len(devs))
+
+    # 「全部通过」和「没有任何记录」是两件事，不能混为一谈。
+    #
+    # 原来这里无条件打印「本轮 N 个 dev 全部 success」。但如果 Actions
+    # 一次都没跑过（新建仓库 / workflow 路径不对 / 配额用尽），
+    # API 返回 200 + 空列表，run_state 和 bad 都是空的 ——
+    # 于是那句 print 会断言一个**根本没验证过**的事实。
+    #
+    # 对比判据一：它在 workflow_runs 为空时直接跳过检查、不打印任何结论，
+    # 语义上没有说谎。判据二必须同样诚实。
+    if all_runs and checked > 0 and checked < len(devs):
+        print("CI 记录不全：本轮 %d 个 dev 里只查到 %d 个的 CI 记录。"
+              "缺失的那部分不能当作通过，请先确认 CI 有在跑。"
+              % (len(devs), checked), file=sys.stderr)
+        return 1
+    if not all_runs or checked == 0:
+        print("警告：本轮 %d 个 dev 的 CI 记录一条都没查到（仓库可能刚建、"
+              "Actions 未启用或配额用尽）。本地闸门已过，继续发布，"
+              "但**不能声称 CI 全绿**。" % len(devs), file=sys.stderr)
+    else:
+        print("CI 检查：最新 commit + 本轮 %d 个 dev 全部 success" % checked)
     env = dict(os.environ)
     rc = subprocess.call([sys.executable, str(ROOT / "scripts" / "publish_release.py"),
                           "--repo", REPO, "--tag", target,
@@ -300,7 +401,7 @@ def cmd_official() -> int:
         subprocess.call([sys.executable, str(ROOT / "scripts" / "publish_gitcode.py"),
                          "--owner", os.environ.get("GC_OWNER", owner()),
                          "--repo", REPO, "--tag", target, "--title", "OmniEdge %s" % target,
-                         "--notes-file", "CHANGELOG.md"], env=env)
+                         "--notes-file", release_notes_file(target)], env=env)
     (ROOT / "VERSION").write_text("%s\n" % target.lstrip("v"), encoding="utf-8")
     print("正式版发布完成:", target)
 

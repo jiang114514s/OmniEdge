@@ -37,3 +37,12 @@ cmake-build-*/
 .idea/
 .vscode/
 .DS_Store
+
+# 临时构建/审计目录（历史遗留，逐个出现在仓库根）
+build_*/
+
+# 探针与一次性产物
+probe*/
+*.log
+*.tmp
+a.txt

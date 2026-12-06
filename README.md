@@ -42,12 +42,15 @@
 
 #### 0. CPU + Vulkan 混合（v0.9 新增）
 
-![训练消融](docs/assets/training_ablation.png)
+> 这里原来贴了一张 `docs/assets/training_ablation.png`（训练消融图）—— 贴错位置，与 Vulkan 无关；
+> 且该图不是任何脚本的产物（`tools/make_assets.py` 只生成 `lr_schedule.png` / `smoothness_judge.png`），
+> 图里画的还是旧版 240 步实验。已从本节移除，训练曲线见 §3。
 
 - **大矩阵给 GPU，编排留 CPU**：输出层 151936×896 这种 GEMV 交给 Vulkan，RoPE/softmax/KV 留在 CPU。
 - **零拷贝**：`VK_EXT_external_memory_host` 把 mmap 的 `.omniex` 页直接导入 `VkBuffer`，权重一次都不搬。
 - **自动标定**：手机 GPU/CPU 吞吐比从 0.3 到 5 都有，固定切分会让弱 GPU 成为瓶颈
-  （mock 实测 12.6 → 9.9 tok/s）；标定后按实测吞吐分配行数。
+  （mock 实测 12.6 → 9.9 tok/s —— **v0.9 历史值，本次未重测**：复核只验到"标定后 mock 与纯 CPU 持平"
+  6.66 vs 6.96 tok/s，同窗口相邻两跑）；标定后按实测吞吐分配行数。
 - **三级退化，全程不抛异常**：① 支持 `VK_EXT_external_memory_host` → mmap 页直接导入，零拷贝；
   ② 没有该扩展（如 Adreno 740）→ device-local + staging **一次性上传**，推理期仍零拷贝（dev.6 起）；
   ③ 没有 Vulkan / 初始化失败 → 纯 CPU。GPU 半路失败则一次回退并永久禁用。
@@ -105,11 +108,15 @@ omni_cli kernel-bench 896 4864 151936 5     # hidden ffn vocab 重复次数
 
 | 形状 | 浮点单行 | 整数 4 行 | 整数/浮点 |
 |---|---:|---:|---:|
-| 896×896（q/o 投影） | 0.14 ms | 0.13 ms | -11% |
-| 4864×896（gate/up） | 0.79 ms | 0.85 ms | **+7%** |
-| 8192×896（lm_head 前 8192 行） | 1.47 ms | 1.69 ms | **+15%** |
+| 896×896（q/o 投影） | 0.17 ms | 0.19 ms | **+12%** |
+| 4864×896（gate/up） | 0.74 ms | 0.80 ms | **+8%** |
+| 8192×896（lm_head 前 8192 行） | 1.22 ms | 1.39 ms | **+14%** |
 
-> 上面三行是**一次测量**（同机连跑三次会有 ±5% 波动，详见 `tools/bench_shapes.cpp`；
+> **原表 896×896 那行写的是 `-11%`（整数更快），符号是错的**：三轮复核
+> （`omni_cli kernel-bench 896 4864 151936 10`）稳定落在 **+8%~+14%**，没有任何一轮为负。
+> 一个负号会让这一行与同表另两行、以及"x86 默认关"的结论自相矛盾，已改正。
+>
+> 本表是**一次测量**（同机连跑三次会有 ±5% 波动，详见 `tools/bench_shapes.cpp`；
 > 超宽行那种形状波动能到 3 倍，所以本表只列 cols=896 的稳定形状）。
 
 机理和取舍全写在 [`docs/benchmark.md`](docs/benchmark.md) §7：AVX2 的 `vfmaddps` 已经是
@@ -158,7 +165,7 @@ omni_cli kernel-bench 896 4864 151936 5     # hidden ffn vocab 重复次数
 - 续训不需要“反量化 → 训练 → 再量化”的往返漂移；
 - 手机上的数值行为 ≈ Colab 上的数值行为（同一套 Q4_0 点积内核，标量参考实现 + AVX2/NEON 实现，
   加载时用确定性数据**运行时对拍**，对不上就永久退回标量并打日志）。
-  量级要说清楚：实测 C++ ↔ numpy 差 **5.1e-07（迷你）/ 9.5e-05（真实 0.5B）**，argmax 一致；
+  量级要说清楚：实测 C++ ↔ numpy 差 **5.243e-07（迷你，mean 2.566e-07）/ 2.644e-05（真实 0.5B，mean 5.571e-06）**，argmax 一致；
   但 v0.10 为了拆 `vfmadd` 延迟链改了块内累加顺序，**跨微架构不再逐位相同**（差 ~1 ulp），
   详见 [`docs/parity.md`](docs/parity.md) 第 4 条。
 
@@ -180,23 +187,31 @@ OmniEdge 的 `desktop_train` 里把这三点逐个按住：
 
 ![真实训练曲线](docs/assets/selftest_loss.png)
 
-上面这张图不是示意图，是 `train_omni.py --selftest` 在 CPU 上跑 240 步真梯度下降的产物。
+上面这张图不是示意图，是 `train_omni.py --selftest` 在 CPU 上真梯度下降的产物。
 **每次跑的数字都会略有不同**（随机初始化 + 15% 噪声标签），所以这里给出的是
-`runs/selftest/report.json` 里的一次真实记录（该文件由 `--selftest` **自动写出**，可核对）：
+`runs/selftest/report.json` 里的一次真实记录（该文件由 `--selftest` **自动写出**，可核对）。
 
-| 组 | 终点 loss | 相对抖动 | EMA 单调占比 | 尖峰 | 线性拟合 R² |
-|---|---:|---:|---:|---:|---:|
-| A 裸 CE（固定 lr，不裁剪） | 0.118 | 1.07e-02 | 94.1% | 0 | 0.9267 |
-| B + warmup/cosine + 裁剪 | 0.604 | 8.21e-03 | 89.1% | 0 | 0.9394 |
-| C + KL(EMA teacher) + MSE | 0.837 | **7.03e-03** | 89.5% | 0 | **0.9505** |
+**判据是留出集，不是训练集。** 训练集上有 15% 标签被翻转，按生成模型闭式算出的
+训练集噪声下界是 **1.1868 nats** —— 训练 loss 掉到这以下，说明模型在背错标签，不是学得更好。
 
-看这张表要抓两点，否则会被"A 的终点 loss 最低"带跑：
-1. **A 的终点 loss 低不代表更好** —— 它是固定 lr 一路冲下去，过拟合了 15% 的噪声标签；
-   B/C 有 schedule 收敛更稳，所以才用"抖动 + R²"而不是"终点 loss"当判据。
-2. **单调占比 A 最高（94.1%）也不是结论**：这只是"每一步几乎都在降"的比例，
-   与"曲线直不直"是两件事，所以 `assert_smoothness` 要四个指标一起看。
-下面那条残差曲线是故意的 —— 它把"不完美"也画出来了。想更直就加长 warmup、调小 `min_lr_ratio`，
-判据会告诉你有没有变好。
+| 组 | 训练 CE | **留出 CE** | 尾段斜率/step | 单步最大跌幅 | 判定 |
+|---|---:|---:|---:|---:|:--:|
+| A 裸 CE（固定 lr，不裁剪） | 0.8892 | 0.9701 | **+2.81e-05** | 21.3% | ❌ fail |
+| B + warmup/cosine + 裁剪 | 1.0353 | **0.9105** | −1.08e-04 | 14.2% | ✅ pass |
+| C + KL(EMA teacher) + MSE | 1.0575 | 0.9494 | **−2.23e-04** | 13.8% | ✅ pass |
+
+看这张表要抓三点：
+
+1. **A 的训练 CE 最低（0.8892），但这正是它 fail 的原因** —— 它比噪声下界 1.1868 还低
+   **0.298 nats**，把 15% 翻错的标签背下来了。留出 CE 在尾段已经不降反升（斜率 +2.81e-05）。
+2. **B/C 的训练 CE 被抬到 1.035/1.058**，离噪声下界更近（更诚实），
+   而留出 CE 仍在下降且尾段斜率为负。**整体略抬高、下降依然明显** —— 这才是要的形状。
+3. **单步最大跌幅**量化了"断崖"：A 在 step 10 一步就掉掉总降幅的 **21.3%**，
+   B/C 压到 **14.2%/13.8%** 并把最陡段推到 warmup 结束后（step 40–50），所以是平滑下降。
+
+> 旧版这里贴的是 **240 步、只看训练集** 的表（A 0.118 / B 0.604 / C 0.837），
+> 那张表已经作废：A 的 0.118 就是"掉得离谱"的来源，而且它把过拟合当成了收敛好。
+> 完整说明与复现命令见 [`docs/training.md`](docs/training.md)。
 
 ---
 
@@ -251,7 +266,7 @@ python converter/convert.py \
   --backend auto            # auto | llama.cpp | mnn | reference
 ```
 
-产物：一个 `.omniex`（**Qwen2.5-0.5B 实测 350,982,976 字节 = 351.0 MB**：
+产物：一个 `.omniex`（**Qwen2.5-0.5B 实测 350,983,040 字节 = 351.0 MB**：
 FFN/attn 走 Q4_0，`embed`/`lm_head` 走 **Q8_0**，norm 走 fp32；290 张量）
 + 一个 `.omniex.json` 元数据。
 自检：
@@ -322,21 +337,23 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | 坏文件拒绝 | magic / version / meta_len / nbytes / data_offset / 截断 6 种篡改全部被拒 |
 | 分页 KV vs 稠密参考 | 700 步写读一致，页数 = ⌈700/128⌉，前缀回收正确 |
 | Warmup+Cosine | 峰值 2.00e-04，末端 1.00e-05（5%），warmup 段严格单调升 |
-| 真实训练（torch, CPU） | 240 步，产物落盘在 `runs/selftest/report.json`：A/B/C 三组的终点 loss、抖动、单调占比、尖峰、R² 全在里面（见 §3 那张表） |
-| C++ 单元测试（zig 交叉编译） | `test_ops` **19/19**、`test_hybrid` **29/29**（量化/点积/线程池/KV 分页/Arena/零拷贝与上传两条路径/标定/回退/对齐算术） |
-| C++ ↔ numpy 前向对齐 | 迷你模型 `5.1e-07`；**真实 0.5B 模型 `9.5e-05`，top-5 token 完全一致** |
+| 真实训练（torch, CPU） | **600 步 + 1536 样本干净留出集**，产物落盘在 `runs/selftest/report.json`：A/B/C 三组的训练 CE、留出 CE、尾段斜率、单步最大跌幅、单调占比、R² 全在里面（见 [`docs/training.md` §2](docs/training.md)） |
+| C++ 单元测试（zig 交叉编译） | `test_ops` **19/19**、`test_hybrid` **28/28**（量化/点积/线程池/KV 分页/Arena/零拷贝与上传两条路径/标定/回退/对齐算术） |
+| C++ ↔ numpy 前向对齐 | 迷你 `5.243e-07`；**真实 0.5B `2.644e-05`，top-5 token 与 argmax 完全一致** |
 | **真实 0.5B 端到端** | 351 MB 的 `qwen2.5-0.5b-int4.omniex`，桌面纯 CPU 输出通顺中文（见 [`docs/real-model.md`](docs/real-model.md)） |
-| 真实模型桌面速度（x86 AVX2，8 线程） | decode **14.4~15.0 tok/s**（3 次中位数）、prefill **32.5 ms/token**；同机标量（单线程）基线 3.63 tok/s / 165 ms/token → **4.1× / 5.1×**。
-  线程扩展实测：4 线程 13.3~13.7 → 8 线程 **14.4~15.0 tok/s（+12%）**，所以桌面端默认用满 |
-| CPU+Vulkan 混合（mock，自动标定） | decode **12.6 tok/s**（与纯 CPU 持平 → 调度零损耗）；GPU 真实数字待真机 |
-| 训练平滑度消融（240 步，15% 噪声） | 抖动 1.07e-02 → 8.21e-03 → **7.03e-03**；R² 0.9267 → 0.9394 → **0.9505**（取自 `runs/selftest/report.json`，每次跑有小幅波动） |
-| **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **4733 ms**（拓扑修复后，多线程从"完全失效"变为有效；**3866 ms 是 4 线程的中位数，别混用**）。补上 NEON 后同一台机 decode 中位数 **12.12 tok/s**（峰值 15.87）。详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |
+| 真实模型桌面速度（x86 AVX2，4 线程） | **decode 9.2~9.6 tok/s（快态）/ 3.8~4.0 tok/s（慢态）**。fp16 查表的收益**已下调**：同源码严格对照实测 **+1.5%（7/8 轮为正）**，判定 WEAK —— 此前记的 +12.7% / +12.22% 混入了二进制版本差异，见 §9.31。8 线程受虚拟化负载影响更大，见 [`docs/benchmark.md`](docs/benchmark.md) §9.17。这是本机可复现的数字，详见 [`docs/benchmark.md`](docs/benchmark.md) §9.14。<br>**更正**：此前这里写的是 `decode 17.70~17.88 tok/s / prefill 655 ms`。核对发现那组数据来自 `build/omni_dev.exe` —— 一个**有 `profile` 子命令、而当前源码没有 `cmd_profile`** 的旧二进制，**不是从本仓库源码编出来的**，因此不能算作本项目的性能。已排除的七个原因见 §9.14。 |
+| 为什么当前 decode 慢 | **实测线程扩展性 0.9× ~ 1.2×（跨状态区间，单点值不可靠）**（1T 120.7 ms/tok → 4T 108.1 ms/tok，8T 反而 111.7 ms 更慢）。每 token 权重流量 334.7 MB，折算有效带宽 1T 2.8 / 4T 3.1 / 8T 3.0 GB/s —— **加线程换不来带宽**，说明是访存延迟 + 并行度受限，不是算力瓶颈。另：int8 内核（`OMNI_INT_DOT`）在 x86 decode 上**反而更慢**（端到端实测 119.8 vs 107.7 ms/tok，**−11%**），默认关闭。数字见 [`docs/benchmark.md`](docs/benchmark.md) §9.31 / §9.32 |
+| 相对标量基线 | 单线程真标量构建实测 **1.61 tok/s / 534 ms per token**。与 SIMD 版的比值是**线程 × SIMD 的合计**，不是纯 SIMD 加速比 —— 两个口径不能混着写。 |
+| CPU+Vulkan 混合（mock，自动标定） | 本次实测 `OMNI_VK=mock`：**6.66 vs 纯 CPU 6.96 tok/s**（持平 → 调度零损耗）；`OMNI_VK=1` 无设备时干净回退纯 CPU。**GPU 真实吞吐未验证**（本机无 Vulkan 设备） |
+| 训练平滑度消融（600 步，15% 噪声） | **A 是负对照**：训练 CE 0.8892 但**跌破噪声下界 0.298 nats**（把翻错标签背下来了），留出 CE 尾段斜率转正（+2.81e-05）、单步最大跌幅占总降幅 21.3% → 判 fail。<br>**B**：训练 CE 1.0353、留出 CE **0.9105**、尾段 −1.08e-04（R² 0.853）、最大单步 14.2% → pass。<br>**C（+KL）**：训练 CE 1.0575、留出 CE 0.9494、尾段 **−2.23e-04**（R² 0.914）、最大单步 13.8% → pass。<br>即：**整体略抬高、下降依然明显、不再是断崖**。数字全部取自 `runs/selftest/report.json` |
+| **真机（OnePlus PKG110 / SM8550 / Android 15）** | 3 线程 decode **4.60 tok/s**、prefill 32 token **4733 ms**（拓扑修复后，多线程从"完全失效"变为有效）。补上 NEON 后同一台机 decode 记为 **12.12 tok/s**（峰值 15.87）（**真机历史值，仓库内无原始输出/log 底稿，本次审计无设备，未重测**）。详见 [`docs/benchmark.md`](docs/benchmark.md) 与 [`DEVICE_REPORT.md`](docs/device-report/DEVICE_REPORT.md) |
 
 | 图 | 内容 |
 |---|---|
 | [`lr_schedule.png`](docs/assets/lr_schedule.png) | 手写 Warmup+Cosine 的真实形状与转折点 |
 | [`smoothness_judge.png`](docs/assets/smoothness_judge.png) | 判据长什么样：什么曲线会被拒、什么会通过 |
-| [`selftest_loss.png`](docs/assets/selftest_loss.png) | 真训练曲线 + 线性拟合 + 残差 |
+| [`selftest_loss.png`](docs/assets/selftest_loss.png) | 真训练曲线 + 线性拟合 + 残差（600 步、当前 `report.json` 同源） |
+| [`kl_vs_ce.png`](docs/assets/kl_vs_ce.png) | A/B/C 三线对比 + 相对抖动（上=EMA loss、下=jitter） |
 
 ## 当前状态
 
@@ -345,7 +362,7 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 | 目录/文档/格式规范 | ✅ 完成（`converter/OMNIEX_SPEC.md` / `ARCHITECTURE.md` / `docs/parity.md`） |
 | `convert.py`（HF → .omniex） | ✅ 本机跑通（reference 后端；llama.cpp 走 GGUF 往返导入；MNN 产出对照） |
 | `verify_omniex.py` | ✅ 独立校验器 + 6 类篡改模糊测试 |
-| `core_engine` | ✅ 编译通过 + **19 项单测**通过 + 跨语言 logits 对齐 5.1e-07（见 `docs/build.md`） |
+| `core_engine` | ✅ 编译通过 + **19 项单测**通过 + 跨语言 logits 对齐 5.243e-07（见 `docs/build.md`） |
 | 内核对比（`omni_cli kernel-bench`） | ✅ x86 已量；**ARM + dotprod 待真机**（一条命令，见 §1.5） |
 | Android JNI / Kotlin / Gradle | ✅ 骨架完成 ⏳ 待真机（需要你的设备） |
 | `desktop_train` 手写循环 | ✅ 本机 CPU 实跑通过（torch 2.15 CPU） |
@@ -360,12 +377,13 @@ g++ -std=c++17 -O2 -Icore_engine/include core_engine/tests/test_ops.cpp \
 - ~~**v0.1**：链路打通，Qwen2.5-0.5B 全流程可跑，Android 出 token。~~ ✅
 - ~~**v0.2**：KV Cache 分页 + 前缀复用~~ ✅ ／ ~~**v0.3**：融合多 token prefill~~ ✅ ／ ~~**v0.7**：NEON 内核~~ ✅（注意：NEON 是 v0.7 补的，不是 v0.3 —— 原 Roadmap 的版本归属写错了）
 - ~~**v0.9**：CPU + Vulkan 混合调度、自动标定、失败一次回退~~ ✅
-- **v0.10（当前，dev 阶段）**：内核可裁决（`kernel-bench`）+ 整数点积 + 文档纠偏。
+- ~~**v0.10**：内核可裁决（`kernel-bench`）+ 整数点积 + 文档纠偏。~~ ✅ 已发正式版
   正式版条件按 `docs/release-policy.md`：10 个 dev + CI 全绿。
 - **v0.11（下一步，按收益排序）**：
   1. **真机裁决整数点积**：ARM+dotprod 上 `kernel-bench` 拿到实数，负的就默认开；
   2. Vulkan 真机 bring-up 复测（dev.6 已修掉三个启动期 bug，等设备验证）；
-  3. lm_head 从"少读字节"下手（分块 argmax / 更低位宽），**不是**换 int8 算术 ——
+  3. lm_head 只走"更低位宽"这条路。**分块 argmax 已经实现，但实测不加速**（12 轮中位数 −0.3%，见 benchmark §9.25）；
+     它省的是写 151936 个 float 的带宽，而瓶颈在算那 27.4% 的 Q8_0 block。也**不是**换 int8 算术 ——
      它已经是字节带宽受限，换算术收益为零（证据见 `docs/benchmark.md` §7）。
 - **v0.2x**：`.omniex` 支持 per-channel scale + 混合精度层选择（attention 保 8-bit，FFN 走 4-bit）。
 

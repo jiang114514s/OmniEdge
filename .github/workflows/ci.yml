@@ -43,8 +43,12 @@ jobs:
           python-version: "3.11"
       - run: pip install numpy
       - name: 构建 core_engine + 测试（cmake，自带 g++）
-        # CMakeLists.txt 会构建 test_ops / test_hybrid / test_prefill_parity /
-        # test_forward / test_kernel_correctness / test_exp_accuracy 六份。
+        # CMakeLists.txt 实际构建的是这六份：
+        #   test_ops / test_prefill_parity / test_hybrid /
+        #   test_kernel_correctness / test_exp_accuracy / test_lmhead_topk
+        # 注意 test_forward **不在** CMake 里，它在下面的 parity job 单独用 g++ 编。
+        # （旧注释把 test_forward 算进这六份、又漏了 test_lmhead_topk，
+        #  于是 test_lmhead_topk 一直被构建但从未被执行 —— 见下面新增的步骤。）
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNI_BUILD_TESTS=ON core_engine
           cmake --build build -j
@@ -60,6 +64,16 @@ jobs:
           python converter/tests/make_tiny_model.py
           python converter/convert.py --model converter/tests/tiny_qwen \
             --out models/tiny.omniex --backend reference
+      - name: lm_head 分块 top-k 端到端一致性（v0.11 roadmap 第 3 条）
+        # 这个测试原来一直被 CMake 构建、但 CI **从不执行** ——
+        # "编译通过"被当成了"验证过"。它测的是 decode_topk() 那条真实上线路径
+        # （走完 24 层 → 拿 xn_ → chunk 行分段算 lm_head），
+        # top-5 必须与"把整份 logits 物化出来再取 top-5"完全相同。
+        # test_kernel_correctness 的 G 组只测内核本身，测不到这里的接线错误。
+        # 必须传模型：不带参数时 test_lmhead_topk 自己 return 2（打印 usage）。
+        # 用上面「生成迷你模型」步骤产出的 models/tiny.omniex。
+        # 注意这一步必须排在生成模型之后 —— 否则文件不存在、load 失败。
+        run: ./build/test_lmhead_topk models/tiny.omniex
       - name: 批量 prefill 与逐 token 的一致性
         run: ./build/test_prefill_parity models/tiny.omniex 1 2 3
       - name: C++ 与 numpy 参考实现比对（迷你模型）

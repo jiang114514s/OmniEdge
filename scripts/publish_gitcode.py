@@ -92,6 +92,30 @@ def main() -> int:
 
     cli = Client(token)
     repo_path = "/repos/%s/%s" % (args.owner, args.repo)
+
+    # ---- 先确认远端仓库存在（首次发布必须）----
+    #
+    # 与 GitHub 那条路径同样的问题：下面每一行都直接写
+    # /repos/{owner}/{repo}/contents/...，仓库不存在时全部 404。
+    #
+    # 区别：GitHub 有公开的 `POST /user/repos` 可以程序化建仓，
+    # GitCode 这边的创建入口在网页端/另一套接口上，**没有可靠地程序化建仓**。
+    # 所以这里选择**尽早失败并说清怎么办**，而不是让 159 个文件
+    # 逐个 404、最后只报一句 "failed=159"。
+    st, probe = cli.call("GET", repo_path)
+    if st == 404:
+        print(
+            "远端仓库 %s/%s 不存在。\n"
+            "  GitHub 侧 publish_release.py 会自动创建；GitCode 侧需要在网页上先建好仓库：\n"
+            "    https://gitcode.com/%s  ->  新建仓库 %s\n"
+            "  建好（哪怕是空仓库、带一个 README）之后重跑本脚本即可。"
+            % (args.owner, args.repo, args.owner, args.repo),
+            file=sys.stderr)
+        return 2
+    if st not in (200, 201):
+        print("无法确认仓库状态: %s %s" % (st, str(probe)[:200]), file=sys.stderr)
+        return 1
+
     changed = same = failed = 0
 
     for p in pub.collect():
@@ -149,12 +173,16 @@ def main() -> int:
     print("sync done: changed=%d unchanged=%d failed=%d" % (changed, same, failed))
 
     if args.tag:
+        # 复用 publish_release 的实现，不要在两边各写一份 ——
+        # 之前这里用的是 `text.find("## [" + ver + "]")`，正式版
+        # （CHANGELOG 里只有 dev 条目）会回退成整个文件。GitHub 那条路径
+        # 已经修过了，这里如果继续各写一份，就只会修一边。
         notes = ""
         if args.notes_file and (ROOT / args.notes_file).exists():
             text = (ROOT / args.notes_file).read_text(encoding="utf-8")
-            marker = "## [" + args.tag.lstrip("v") + "]"
-            idx = text.find(marker)
-            notes = text[idx:] if idx >= 0 else text
+            notes, how = pub.extract_release_notes(args.tag, text)
+            if how != "exact":
+                print("[warn] release notes 来源: " + how, file=sys.stderr)
         # 开发版要标成 prerelease（GitHub 那边是 --prerelease，这里保持一致）
         is_dev = "-dev." in args.tag
         st, rel_res = cli.call("POST", repo_path + "/releases", {

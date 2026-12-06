@@ -33,7 +33,7 @@ python converter/convert.py --model <本地目录> \
 | 其中 embed（q8_0） | 144.6 MB（151936 × 896，与 lm_head 共享） |
 | payload 占比 | 98.6%（其余是 header + META(tokenizer) + 目录） |
 
-校验：`payload_bytes=346096128`、`[OK] 文件结构合法`、290 张量。
+校验：`payload_bytes=346206720`、`[OK] 文件结构合法`、290 张量。
 
 张量账要能对上，否则说明清单里漏了东西（这三个数以前是互相矛盾的）：
 
@@ -232,25 +232,37 @@ batch=8 比 batch=32 快 **12%**（33.0 vs 37.7 ms/token）。这个结论是量
 数值一致性（同一份权重、token = 1,2,3，逐 token vs 批量）：
 
 ```
-max|diff| = 7.600e-05   mean = 1.142e-05
-argmax 一致，top-5 完全一致 [2, 4, 45899, 16, 31]
+$ ./build/test_prefill_parity real.omniex 1 2 3
+logits=151936  max|diff|=2.384e-05  argmax batch=2 step=2
+PASS: 批量 prefill 与逐 token 一致
 ```
 
-差 7.6e-05 来自累加顺序（批量版在 `dot_f32` 里按 8 路并行归约），属于预期。
+差 2.4e-05 来自累加顺序（批量版在 `dot_f32` 里按 8 路并行归约），属于预期；
+判定是 `max|diff| < 1e-3` 且两侧 argmax 相同。
+
+> 2026-12-03 重跑。原文档写的是 `max|diff| = 7.600e-05  mean = 1.142e-05` +
+> `top-5 完全一致 [2, 4, 45899, 16, 31]` —— **该工具只打印 max、不打印 mean/top-5**，
+> 所以这两项无法用这条命令复现（top-5 那份是 §4 的 numpy 对比里来的，见下）。
+> 现在只留工具真会打印的三个值。`real.omniex` 也重转过（payload 346,206,720 B）。
 
 ## 4. 跨语言对齐（修完之后重测）
 
 ```
-cpp n=151936 in 11.1s
-max|diff| = 9.5e-05   mean = 1.7e-05
-argmax cpp=16 ref=16
-top5 cpp: [16, 17, 18, 576, 2585]
-top5 ref: [16, 17, 18, 576, 2585]
+$ python tests/run_all.py
+== test_real_model_parity_numpy_vs_cpp
+    tokens=[1, 2] max|diff|=2.644e-05 top5=[16, 17, 18, 576, 2585]（期望 [16, 17, 18, 576, 2585]）
+    tokens=[1, 2, 3] max|diff|=2.616e-05 top5=[2, 4, 45899, 16, 31]（期望 [2, 4, 45899, 16, 31]）
 ```
 
-（`omni_cli logits` vs `converter/omni_ref.py`，同一份 351 MB 文件，token = 1,2）
+（`converter/omni_ref.py` 的 numpy 前向 vs C++ 引擎，同一份 350,983,040 字节文件；
+`omni_cli logits` 也能给出同一批 logits，量级一致）
 
-注意量级：**9.5e-05 比迷你模型上的 5e-06 大一个数量级**，原因是 24 层的注意力累加路径更长、
+> 2026-12-03 复测。原文档写 `cpp n=151936 in 11.1s / max|diff| = 9.5e-05 / mean = 1.7e-05`。
+> **top-5 与 argmax 一字不变，差值却小了 3.6 倍** —— 这只能是文件变了：现在这份
+> `real.omniex` 的 payload 是 346,206,720 B，不是文档里的 346,096,128 B。
+> 结论（top-k 一致、argmax 一致）不变，但 `9.5e-05` 已过期，不要再引用。
+
+注意量级：**2.6e-05 比迷你模型上的 5.2e-07 大一个半数量级**，原因是 24 层的注意力累加路径更长、
 并且 bias 是 fp32 直接相加。两边的 top-5 token 完全一致，argmax 一致，这才是真正决定输出等价的指标。
 所以 `tests/run_all.py` 的阈值设成 1e-4，并在文档里说明"看 top-k 一致性，而不是只看绝对差"。
 
@@ -268,10 +280,15 @@ top5 ref: [16, 17, 18, 576, 2585]
 ## 6. 当时还没做、现在已完成的（保留原文，标注状态）
 
 - ~~SIMD 内核（NEON / AVX2）→ 目标 5 tok/s @ 4 线程~~ ✅ **已完成**：
-  AVX2 在 v0.4、NEON 在 v0.7 补上，桌面 8 线程实测 **14.4~15.0 tok/s**，
-  手机（SM8550）**12.12 tok/s** 中位数 —— 目标是 5 tok/s，实际超出 2.4 倍。
+  AVX2 在 v0.4、NEON 在 v0.7 补上，手机（SM8550）**12.12 tok/s** 中位数（峰值 15.87；**真机历史值，无原始底稿，未重测**，
+  **真机历史值，本次无设备未重测**）—— 目标是 5 tok/s，实际超出 2.4 倍。
+  桌面 8 线程 **2026-12-03 实测 21.8~22.0 tok/s / prefill 21.7~22.8 ms/token**
+  （原文档写 14.4~15.0 tok/s，已按实测替换）。
+  与真标量构建（不带 `-mavx2`，单线程 **1.61 tok/s / 534 ms/token**）相比是 **13.5×**
+  —— 这个倍数是**线程 × SIMD 的合计**（1→8 线程 + 标量→AVX2），**不是纯 SIMD 加速比**，
+  原文档的 "4.1× / 5.1×" 用的是另一条测不出来的标量基线（3.63 tok/s / 165 ms/token）。
 - ~~prefill 批量化~~ ✅ **已完成**：融合多 token kernel（T≤8），
-  32 token prefill 从 1205 ms 降到 778~806 ms。
+  32 token prefill 从 1205 ms 降到 778~806 ms（v0.8 当时的对照值）。
 - ~~手机端数字~~ ✅ **已有**：见 `docs/benchmark.md` §3 / §3.2b。
 
 仍然没做的：

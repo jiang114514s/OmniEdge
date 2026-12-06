@@ -1,0 +1,216 @@
+{
+ "generated_by": "python scripts/ci_remote_audit.py --update",
+ "count": 30,
+ "files": [
+  {
+   "path": "tests/run_all.py",
+   "bytes": 27482,
+   "lines": 636,
+   "sha256": "9ff12c25c87c7be362e5176d75d6f309da3654aef9c74b8ca0c6b4dcacff24b5",
+   "note": "16 条用例 + --with-cpp/-k/--list"
+  },
+  {
+   "path": ".github/workflows/ci.yml",
+   "bytes": 5953,
+   "lines": 135,
+   "sha256": "f05af76de6b0b75c07222debf4d9c93828504213a619f6a119326031ffb27c5d",
+   "note": "5 个 job（python/cpp/jni-hostcheck/cli/parity）"
+  },
+  {
+   "path": "scripts/ci_cpp.py",
+   "bytes": 41241,
+   "lines": 826,
+   "sha256": "bd8cfddb26da8f99498823007783801d3b398093135f24b2bac3a2b26ee3ea4c",
+   "note": "C++ 闸门（三方对账 + bench 审计 + --bench 入口）"
+  },
+  {
+   "path": "scripts/ci_parity.py",
+   "bytes": 9954,
+   "lines": 222,
+   "sha256": "fe98706d5866a00ff261c0ac4b734cd338f8d1fb3bf02bf6c0dd59019e00470e",
+   "note": "真实 0.5B numpy<->C++ 端到端"
+  },
+  {
+   "path": "scripts/ci_selftest.py",
+   "bytes": 4680,
+   "lines": 139,
+   "sha256": "20b90e765b1039d0349ad17b2242c47fee2d3b5ff5c3d05da44c6d37ee496fd6",
+   "note": "闸门自检"
+  },
+  {
+   "path": "scripts/ci_remote_audit.py",
+   "bytes": 30264,
+   "lines": 627,
+   "sha256": "d9eba5ae1c78a636eb174908967b00651df752d5141387a725eddd60d1204b37",
+   "note": "远端内容闸门（sha256 lock + 双后端）"
+  },
+  {
+   "path": "tests/test_kernel_parity.py",
+   "bytes": 15257,
+   "lines": 319,
+   "sha256": "458b75a13331aabccb202fdeaf8e2c92f15e7915e01ec768fc3e1970d7b6f33b",
+   "note": "kernel 级对拍"
+  },
+  {
+   "path": "core_engine/tests/test_kernel_correctness.cpp",
+   "bytes": 30456,
+   "lines": 567,
+   "sha256": "d689021e4529ac30fbdcc9d3b4c2b0a462e7c3cceb0a2da76b17526727acf0fe",
+   "note": "算子/分页KV/分块argmax/matmul_topk(G组5条)"
+  },
+  {
+   "path": "core_engine/tests/test_ops.cpp",
+   "bytes": 11010,
+   "lines": 235,
+   "sha256": "ac3947db1f0bad1b2e4069ac21a7b27ac91ccc92b7d9a73f8fdfd4235fbbbc00",
+   "note": "基础算子 + [CHECK-SITES]"
+  },
+  {
+   "path": "core_engine/tests/test_hybrid.cpp",
+   "bytes": 11224,
+   "lines": 228,
+   "sha256": "f0366c755333e8489ed384bbb5ebc34d0b0532f72c01d682f81668742f66078c",
+   "note": "混合后端 / 标定 / mock GPU"
+  },
+  {
+   "path": "core_engine/tests/test_exp_accuracy.cpp",
+   "bytes": 5936,
+   "lines": 132,
+   "sha256": "5ade42071cccaf423fb53f3629078349a7afe894d929e7aa76706220089d6566",
+   "note": "exp 近似函数级判据"
+  },
+  {
+   "path": "core_engine/tests/test_lmhead_topk.cpp",
+   "bytes": 4018,
+   "lines": 102,
+   "sha256": "f633f2dd16b9fad310ce463b95fcf2c2af77184cb575eced3a786f4fabc54b7b",
+   "note": "分块 top-k 等价性"
+  },
+  {
+   "path": "core_engine/tests/test_forward.cpp",
+   "bytes": 5358,
+   "lines": 124,
+   "sha256": "1825734b7208b51bd3f3e60ce03fdf7fb2df297095ad767e77e47fb40f2eb8ec",
+   "note": "前向：avx2 vs 标量（原 [OK]x0）"
+  },
+  {
+   "path": "core_engine/tests/test_prefill_parity.cpp",
+   "bytes": 4554,
+   "lines": 105,
+   "sha256": "0c19f619a6fe8bbc633c4966c4fbc995aa6d5568292aab81fdf1df3d3accd312",
+   "note": "prefill vs 逐 token（原 [OK]x0）"
+  },
+  {
+   "path": "core_engine/src/omni_ops.cpp",
+   "bytes": 49256,
+   "lines": 1122,
+   "sha256": "857d10c32776aff6a6097f47000950ebf26b1f161c2df7b63440e792b681e8e1",
+   "note": "含 exp 近似 / matmul_topk_parallel / 派发计数"
+  },
+  {
+   "path": "core_engine/include/omni/omni_ops.h",
+   "bytes": 7644,
+   "lines": 135,
+   "sha256": "ef2a4be81450c160093007a42f42a9dd77ad1952c6eb612af6595979ef953bbf",
+   "note": "含 omni_exp_approx / kernel_call_count"
+  },
+  {
+   "path": "core_engine/src/omni_thread_pool.cpp",
+   "bytes": 12477,
+   "lines": 283,
+   "sha256": "34e27c0451ba98cf85ae9e5f3a0440c44e20209c4bee3be106cd2b413b148b1a",
+   "note": "工作窃取 + 净工作耗时判串行"
+  },
+  {
+   "path": "core_engine/include/omni/omni_thread_pool.h",
+   "bytes": 7511,
+   "lines": 134,
+   "sha256": "3f644de881191500bfa2c8db944457ab9ff4c836e66081289ef3b07b2e47e667",
+   "note": "kDispatchUs=20us 实测固定开销"
+  },
+  {
+   "path": "core_engine/src/omni_graph.cpp",
+   "bytes": 38447,
+   "lines": 833,
+   "sha256": "f26ca3efa959b2345fac434dab66c0e7d76ccc784e4ea287596d0341b40d7a02",
+   "note": "Qwen2 forward"
+  },
+  {
+   "path": "core_engine/src/omni_hybrid.cpp",
+   "bytes": 8833,
+   "lines": 203,
+   "sha256": "20d19045d735e85587b74f87cc043fefea8702daa8c1c8562478a3ceff6cfcfa",
+   "note": "标定独立临时缓冲"
+  },
+  {
+   "path": "tools/bench_p1.cpp",
+   "bytes": 12458,
+   "lines": 264,
+   "sha256": "728a3cfaf446976ef5c597ad37f986f6ed9e4377f528477a52ff0a2f2269db27",
+   "note": "8 行批量 vs 逐行 A/B"
+  },
+  {
+   "path": "tools/bench_p2.cpp",
+   "bytes": 12206,
+   "lines": 254,
+   "sha256": "6e223ec83ea6dbbd9879b91414d9400e9a725dafd7a6492faed8426efa835a5e",
+   "note": "派发开销（直通/真派发分开断言）"
+  },
+  {
+   "path": "tools/probe_dispatch.cpp",
+   "bytes": 3261,
+   "lines": 84,
+   "sha256": "1eb694612af8dd20c1528a61d38a904daafce269de200c3cf751bf2c1a82c719",
+   "note": "派发成本 vs 块数"
+  },
+  {
+   "path": "tools/probe_dispatch2.cpp",
+   "bytes": 2213,
+   "lines": 48,
+   "sha256": "d4e7dd69d82d8f2cfb2f07c647edfe7a662fcff6615874113a0047f5307b99a3",
+   "note": "唤醒延迟累积假设的证伪"
+  },
+  {
+   "path": "docs/parity.md",
+   "bytes": 5607,
+   "lines": 150,
+   "sha256": "13835970a334884ee276b416c2e04a8a43bfce856969741f98147d4ef757ce0a",
+   "note": "精度口径（1.5e-02 已作废）"
+  },
+  {
+   "path": "docs/incidents.md",
+   "bytes": 17952,
+   "lines": 470,
+   "sha256": "ecb971ec8ec1749e93d255d1b881d1921a82739c716742b81148a2b17829884d",
+   "note": "8 条真实事故（INC-001..008）"
+  },
+  {
+   "path": "docs/ci-gates.md",
+   "bytes": 7705,
+   "lines": 198,
+   "sha256": "d21335506b5a26a555707af8b1a2c2b1165862b075e188f7d9082477429b4441",
+   "note": "闸门体系：6 原则 + 3 条测量纪律"
+  },
+  {
+   "path": "docs/ci-manifest.lock",
+   "bytes": 5322,
+   "lines": 174,
+   "sha256": "240c37392e32bc5f3361ea5120259d39d35d56b60ed7b98ea097cea4d9a8d28c",
+   "note": "sha256 判据（本文件亦受审计）"
+  },
+  {
+   "path": "docs/perf/profile_decode.md",
+   "bytes": 27905,
+   "lines": 514,
+   "sha256": "004b2c85aec5a4e3c02a3d33ccdaddcf852a7a2201349489434992f61ca8bbe5",
+   "note": "decode 剖析 + P1 两层结论 + P2 派发开销"
+  },
+  {
+   "path": "VERSION",
+   "bytes": 13,
+   "lines": 1,
+   "sha256": "d73261889ee0b1f49fd49e9803962334496e6fa4426c3a8a16da8baadaf408a1",
+   "note": "0.11.0-dev.7\n"
+  }
+ ]
+}

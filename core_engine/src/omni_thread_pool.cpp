@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 #include "omni/omni_proc.h"
 
@@ -40,6 +41,14 @@ ThreadPool::ThreadPool(int n_threads, bool pin_big_cores) {
     if (n_threads <= 0) n_threads = recommend_threads(topo_);
     n_threads_ = std::max(1, n_threads);
     sampled_cpus_.assign(static_cast<size_t>(n_threads_), -1);
+
+    // OMNI_SPIN_US 覆盖自旋窗口（默认 0 = 关闭，即纯 condvar）。
+    // 本机实测自旋是负收益（decode 慢 39%~55%），原因见头文件 set_spin_us 的注释。
+    // 放在起线程之前：worker 一启动就会读 spin_us_，之后再改就是数据竞争。
+    if (const char* e = std::getenv("OMNI_SPIN_US")) {
+        const int v = std::atoi(e);
+        spin_us_ = v < 0 ? 0 : v;
+    }
 
     // worker 0 = 调用线程；这里只创建 n_threads_ - 1 个后台线程。
     // 注意：先把 affinity 算好再起线程，避免线程读到尚未写入的 vector（数据竞争）。
@@ -102,10 +111,38 @@ void ThreadPool::worker_loop(int index) {
 void ThreadPool::worker_loop_impl(int index, std::unique_lock<std::mutex>& lk) {
     uint32_t seen = 0;                 // per-worker：这一代是不是已经跑过
     while (true) {
-        // 必须按引用捕获 seen：按值捕获会在 lambda 构造时就定格，谓词永远看旧值（那就退化成永远唤醒/永不唤醒）
-        cv_start_.wait(lk, [this, &seen]() { return stop_ || generation_ != seen; });
+        // ---- v0.11.2 自旋窗口 ----
+        //
+        // 先在不持锁的情况下自旋等新代号，超过 spin_us_ 才真正睡到 condvar 上。
+        //
+        // 为什么这样安全：generation_ 是 atomic，写端（parallel_for）在持 mu_ 时
+        // 先准备好 job_/job_total_/job_chunk_/pending_，再 ++generation_（release）。
+        // 这边用 acquire 读到新代号，就**一定**能看到那次派发写入的全部字段。
+        //
+        // 为什么需要它：decode 每个 token 要派发上百次，一次 condvar 唤醒往返
+        // 20~88us，累计就是主要开销。自旋命中时只剩几 us。
+        //
+        // 注意 seen 仍然是 per-worker 的局部变量（不能共享，见头文件的警告）。
+        bool spun = false;
+        if (spin_us_ > 0) {
+            const uint64_t deadline = now_us() + static_cast<uint64_t>(spin_us_);
+            while (!stop_ && generation_.load(std::memory_order_acquire) == seen) {
+                if (now_us() >= deadline) break;
+                cpu_relax();
+                spun = true;
+            }
+        }
+        (void)spun;
         if (stop_) return;
-        const uint32_t my_gen = generation_;
+        if (generation_.load(std::memory_order_acquire) == seen) {
+            // 自旋没等到：这才睡。谓词里必须重新检查一次，避免 notify 落在
+            // "自旋超时" 与 "进入 wait" 之间而丢唤醒。
+            cv_start_.wait(lk, [this, &seen]() {
+                return stop_ || generation_.load(std::memory_order_acquire) != seen;
+            });
+            if (stop_) return;
+        }
+        const uint32_t my_gen = generation_.load(std::memory_order_acquire);
         seen = my_gen;
         TP_LOG("worker %d woke for gen %u", index, my_gen);
         lk.unlock();
@@ -121,8 +158,8 @@ void ThreadPool::worker_loop_impl(int index, std::unique_lock<std::mutex>& lk) {
         // 如果这时仍无条件 --pending_，一次计算会被记两次完成，主线程提前返回，
         // 下一次 parallel_for 就会和还在跑的 segment 撞上，最终死等。
         TP_LOG("worker %d finished gen %u (current %u, pending before dec %d)",
-               index, my_gen, generation_, pending_);
-        if (my_gen == generation_) {
+               index, my_gen, generation_.load(std::memory_order_relaxed), pending_);
+        if (my_gen == generation_.load(std::memory_order_relaxed)) {
             if (--pending_ <= 0) cv_done_.notify_one();
         }
     }
@@ -163,7 +200,8 @@ void ThreadPool::parallel_for(int64_t total,
     }
 
     // ---- 串行短路：上一次同类派发整体耗时低于 kSerialMs，就在主线程做完 ----
-    if (serial_mode_ && total <= serial_rows_) {
+    // serial_shortcut_enabled_ 是诊断开关（默认 false = 短路生效）。
+    if (!serial_shortcut_enabled_ && serial_mode_ && total <= serial_rows_) {
         serial_hits_.fetch_add(1, std::memory_order_relaxed);
         fn(0, total);
         return;
@@ -183,13 +221,15 @@ void ThreadPool::parallel_for(int64_t total,
         claim_next_.store(0, std::memory_order_relaxed);
         blocks_done_.store(0, std::memory_order_relaxed);
         pending_ = static_cast<int>(workers_.size());
-        ++generation_;
+        // release：与 worker 侧的 acquire 配对。保证自旋的 worker 看到新代号时，
+        // 上面这几个字段的写入一定已经可见。
+        generation_.fetch_add(1, std::memory_order_release);
     }
     dispatch_.fetch_add(1, std::memory_order_relaxed);
     help_allowed_ = true;
     cv_start_.notify_all();
     TP_LOG("dispatch total=%lld chunk=%lld pending=%d gen=%u workers=%zu", (long long)total,
-           (long long)chunk, pending_, generation_, workers_.size());
+           (long long)chunk, pending_, generation_.load(std::memory_order_relaxed), workers_.size());
 
     // 调用线程也领活（从第 0 块起）
     claim_work(chunk, total, fn);
@@ -250,10 +290,27 @@ void ThreadPool::parallel_for(int64_t total,
         }
     }
 
-    // 串行短路的判定：这次派发整体耗时已经低于"并行净收益为零"的量级，
-    // 就把这个规模记下来。只记住最近一次测到的小规模，避免一次偶发变慢就永久串行。
-    const double ms = static_cast<double>(now_us() - t0) / 1000.0;
-    if (ms < kSerialMs) {
+    // ---- 串行短路的判定 ----
+    //
+    // v0.11.1 修正：原判据是「本次派发**总耗时** < kSerialMs 就把这个规模记为串行」。
+    // 这有两个错：
+    //   1) 总耗时 = 派发固定开销 + 真实工作。拿总耗时当门限，会把
+    //      「工作几乎为 0、时间全花在派发上」和「工作很大、派发占比很小」
+    //      这两类完全不同的派发混在一个阈值里。
+    //   2) 它用**这次**的耗时去判**下次**要不要并行。一次被抢占的慢测量
+    //      会把 serial_mode_ 打成 false，下次一个 30us 的活也会走并行 —— 纯亏。
+    //
+    // 现在的判据：只有「**净工作耗时** < 派发开销」才值得串行。
+    // 净工作耗时 = 总耗时 - kDispatchUs（实测一次 8 线程派发的固定成本）。
+    // probe_dispatch2 实测：min 17.5~23us，median 32~34us（median 被调度噪声污染，
+    // 所以门槛用 min 那一端，再留一点余量）。
+    //
+    // 判据写成「总耗时 < 派发开销 x 2」是等价的、更稳的形式：
+    // 总耗时 - 派发开销 < 派发开销  <=>  总耗时 < 2 x 派发开销。
+    // 含义：真实工作比派发成本还便宜时，并行没意义。
+    const double us = static_cast<double>(now_us() - t0);
+    const double net = us - kDispatchUs;
+    if (net < kDispatchUs) {
         serial_rows_ = static_cast<int>(total);
         serial_mode_ = true;
     } else {

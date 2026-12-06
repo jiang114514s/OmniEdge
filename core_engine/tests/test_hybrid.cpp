@@ -67,6 +67,43 @@ public:
 private:
     omni::AccelInfo info_;
 };
+
+// 提交成功、但 finish() 阶段才失败的后端。
+//
+// 为什么必须单独造一个：上面那个 FailingBackend 是**提交就失败**
+// （matvec_async 直接 return false），走的是 gemv 里的第一条失败分支。
+// 而真机上 TDR 超时 / 显存不足 / 驱动崩溃都发生在**执行阶段** ——
+// 提交是成功的，finish 才报错。那时 GPU 可能**已经写入了部分行**
+// （半截归约、乱序完成），所以 gemv 必须把整段 GPU 区间用 CPU 重算，
+// 而不是只补没算的部分。这条路径以前一次都没被执行过。
+class FinishFailBackend : public omni::AccelBackend {
+public:
+    bool init(std::string*) override {
+        info_.device = "finish-fail";
+        info_.api = "test";
+        info_.external_host_memory = true;
+        info_.uma = true;
+        return true;
+    }
+    const omni::AccelInfo& info() const override { return info_; }
+    bool import_weights(const void* p, size_t n, int* h, std::string*) override {
+        (void)p; (void)n; *h = 1; return true;
+    }
+    void release_weights(int) override {}
+    bool matvec_async(int, omni::DType, const float*, float* y, int64_t n,
+                      int64_t, std::string*) override {
+        // 关键：故意把 y 写成**脏值**，模拟"GPU 半截写入后崩溃"。
+        // 如果 gemv 只补没算的部分而不整段重算，这些脏值会留在结果里，
+        // 下面 maxdiff 检查就会失败。
+        for (int64_t i = 0; i < n; ++i) y[i] = 1e9f;
+        return true;                   // 提交成功
+    }
+    bool finish(std::string*) override { return false; }   // 执行阶段失败
+    double last_op_ms() const override { return 0.0; }
+
+private:
+    omni::AccelInfo info_;
+};
 }  // namespace
 
 int main() {
@@ -212,6 +249,28 @@ int main() {
         }
         check(maxdiff < 1e-3, "GPU 失败后 CPU 补齐，结果不变");
         check(!hy.gpu_enabled(), "一次失败后永久退化（不反复试错）");
+    }
+
+    // ---- 3b. GPU 提交成功、执行阶段才失败 -> 必须整段重算（不能留脏值）
+    //
+    // FinishFailBackend 会把 y 的前 n 行写成 1e9 再报 finish 失败，
+    // 模拟"GPU 半截写入后崩溃"。gemv 必须把整段 GPU 区间用 CPU 重算。
+    // 如果只补"没算的部分"（哪怕一行），maxdiff 就会是 1e9 量级。
+    {
+        omni::ThreadPool pool(4, false);
+        auto ff = std::make_unique<FinishFailBackend>();
+        std::string err;
+        ff->init(&err);
+        omni::HybridExecutor hy(&pool, ff.get(), 0.75);
+        std::vector<float> y_ff(rows, 0.0f);
+        hy.gemv(1, w.data(), omni::DType::Q4_0, x.data(), y_ff.data(), rows, cols);
+        double maxdiff_ff = 0.0;
+        for (int64_t r = 0; r < rows; ++r) {
+            maxdiff_ff = std::fmax(maxdiff_ff, std::fabs(double(y_ff[r]) - double(y_ref[r])));
+        }
+        std::printf("     finish 失败：max|diff|=%.3e（脏值 1e9 已被覆盖）\n", maxdiff_ff);
+        check(maxdiff_ff < 1e-3, "finish 失败后整段重算 —— GPU 写入的脏值被完全覆盖");
+        check(!hy.gpu_enabled(), "finish 失败后同样永久退化");
     }
 
     std::printf("\n[CHECK-SITES] %d  ([OK] %d / [FAIL] %d / [SKIP] %d)\n",

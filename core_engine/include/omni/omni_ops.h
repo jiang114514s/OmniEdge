@@ -112,6 +112,23 @@ void rms_norm(const float* x, const float* weight, float* out, int64_t n, float 
 void rope_apply(float* q, float* k, int64_t n_head, int64_t n_kv_head,
                 int64_t head_dim, int pos, float theta);
 
+// ---- RoPE 查表版：把每个位置、每一对 (i, i+head_dim/2) 的 cos/sin 预先算好，
+// decode / prefill 每层每个 head 直接查，不再重算 pow/cos/sin。
+//
+// 表的布局是 [max_pos][head_dim/2]，行优先。cos_tab / sin_tab 各需
+// max_pos * (head_dim/2) 个 float。
+//
+// 数值契约：rope_apply_table 与 rope_apply 必须**逐位一致**。两者用的是同一条算式
+//   freq = 1 / pow(theta, 2i/head_dim);  ang = pos * freq;  c = cos(ang);  s = sin(ang)
+// 并且旋转式与累加顺序也完全相同 —— rope_precompute 只是把 cos/sin 从循环里提出来，
+// 不改变任何浮点运算的结果。这条由 tests/test_ops.cpp 的逐位对拍守住。
+void rope_precompute(int64_t head_dim, int64_t max_pos, float theta,
+                     float* cos_tab, float* sin_tab);
+
+void rope_apply_table(float* q, float* k, int64_t n_head, int64_t n_kv_head,
+                      int64_t head_dim, int pos,
+                      const float* cos_tab, const float* sin_tab);
+
 // ---- SwiGLU: out = silu(gate) * up
 void swiglu(const float* gate, const float* up, float* out, int64_t n);
 

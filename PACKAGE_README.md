@@ -23,13 +23,17 @@ OmniEdge/
     │   ├── omni_affinity.fixed.cpp          ← ★ 新增：修复后完整文件
     │   └── topology-fix-notes.cpp           ← ★ 新增：修复函数 + 设计注释
     └── device-report/                       ← ★ 新增：真机实验报告
-        ├── DEVICE_REPORT.md                 ← 完整报告（265 行）
+        ├── DEVICE_REPORT.md                 ← 完整报告（241 行）
         ├── cpu_topology_raw.txt             ← /sys 原始拓扑 + meminfo + props
         ├── logits_cpp_tiny.txt              ← C++ 侧 tiny 模型 logits 原始输出
         └── prompt_ids.txt                   ← 端到端生成用的 16 个 token id
 ```
 
-标 ★ 的 7 个文件是本次新增或修改，其余为原始快照。
+标 ★ 的共 7 个条目（其中 `device-report/` 是目录，内含上面 4 个文件；其余 6 个是单文件），
+这批是本次新增或修改，剩下的是原始快照。
+
+> 2026-12-03 复核：`DEVICE_REPORT.md` 当前是 **241 行**（原文写 265 行）；"7 个文件"这个说法与
+> 目录项不一致（7 个 ★ 里有 1 个是目录），已改成"7 个条目"。
 
 ## 核心结论
 

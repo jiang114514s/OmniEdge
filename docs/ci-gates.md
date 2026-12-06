@@ -69,7 +69,59 @@ bench 比 test 更危险：test 的语义是验证，**bench 的语义是测量*
 第 2 条针对的陷阱：**先计时再"顺带验一下"不算闸门**。
 
 第 3 条之外还有个更难抓的：**batch 跑成了循环但结果碰巧对**。
-光比输出相等抓不到，必须断言「走的是批路径」（`OMNI_STATS` 或 atomic 计数器）。
+光比输出相等抓不到，必须断言「走的是批路径」。
+
+**这条已经从"建议"变成"已实现"（v0.11.0-dev.12）**。做法是给 `RunStats` 加两个计数器，
+由 `matmul_batch()` 在三条路径上分别记账：
+
+| 字段 | 含义 |
+|---|---|
+| `batch_gemv_calls` | 走批路径（T≥2，一次处理多行的融合 kernel）的次数 |
+| `serial_gemv_calls` | 退化成逐行处理的次数 |
+
+`test_prefill_parity.cpp` 里先取快照、prefill 后再取，做差断言：
+
+```
+batch_gemv_calls +168   serial_gemv_calls +0      <- 4 token prompt 实测
+[ OK ] prefill 走了批路径（batch_gemv_calls 增加）
+[ OK ] prefill 没有退化成逐行（serial_gemv_calls 未增加）
+```
+
+两个断言缺一不可：只看 `batch>0` 抓不到"批路径跑了一部分、其余偷偷逐行"。
+
+**计数口径的两个细节**（写在这里免得以后改坏）：
+
+1. `T == 1` 时**不计数** —— 那时"批"和"逐行"本来就是同一件事。
+   测试在单 token prompt 上改断言"两个计数都不动"，这仍然是一条真断言，
+   而且能抓住"T==1 也被错误计进批路径"的记账 bug。
+2. 单 token 场景用 `report(true, ...)` 而不是 `++g_skip`。
+   它是**适用性豁免**，不是"没测到"；用 SKIP 会让 `--tokens 5` 这种正常调用在 CI 里报红。
+
+> 为什么不用 `OMNI_STATS` 环境变量：计数器要能被测试**直接读**，
+> 环境变量开关还得管"没开时读到什么"，多一层不确定性。放在 `RunStats` 里，
+> `runner.stats()` 本来就返回它，零额外机制。
+
+**加断言时被实测打脸一次，值得记下来。** 第一版断言不分构建，一律要求
+`batch > 0 && serial == 0`。结果 `ci_cpp` 的**标量构建**直接报红：
+
+```
+[FAIL] prefill 走了批路径（batch_gemv_calls 增加）  batch_gemv_calls=+0  serial_gemv_calls=+14
+[FAIL] prefill 没有退化成逐行（serial_gemv_calls 未增加）  batch_gemv_calls=+0  serial_gemv_calls=+14
+```
+
+这不是 bug，是**事实**：批化的收益来自 `__AVX2__` 下的融合 kernel，
+标量路径本来就没有批实现，prefill 逐行是它的正常行为。
+
+所以断言按构建能力分岔：
+
+| 构建 | 断言 |
+|---|---|
+| `__AVX2__` | `batch > 0` 且 `serial == 0` |
+| 无 AVX2 | `serial > 0` 且 `batch == 0`（不虚报批计数） |
+| prompt 长度 1 | 两者都 `== 0`（计数口径正确） |
+
+如果当时为了"让测试变绿"把标量那条也写成 `batch > 0`，测试就会**撒谎** ——
+它会声称标量构建走了根本不存在的批路径。宁可让断言分岔，也不让闸门说假话。
 
 ---
 

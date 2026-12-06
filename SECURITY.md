@@ -14,8 +14,33 @@
 ```
 https://github.com/jiang114514s/OmniEdge                    -> 200
 https://gitcode.com/jiang114/OmniEdge                       -> 200
-https://raw.gitcode.com/jiang114/OmniEdge/raw/main/README.md -> 200（正文可读）
+https://gitcode.com/jiang114/OmniEdge/raw/main/README.md    -> 200（5890 字节，正文可读）
+
+> **修正记录（v0.11.0-dev.13 实测）**：上面这行原先写的是
+> `https://raw.gitcode.com/jiang114/OmniEdge/raw/main/README.md -> 200`。
+> 复测发现**那个子域名返回 403**（HEAD 和 GET 都是），并不能读。
+> 能读的是 `gitcode.com/.../raw/...` 这条路径。已改。
+>
+> 顺带记一条方法论：403 不代表仓库不存在 ——
+> `https://gitcode.com/jiang114/OmniEdge` 本身是 **200**，仓库在。
+> 错的是 raw 的域名形式，不是仓库。把这两件事混在一起会得出
+> "发布失败"的错误结论。
+>
+> 复核命令（三条都要跑，只看一条会误判）：
+>
+> ```bash
+> curl -s -o /dev/null -w '%{http_code}\n' https://github.com/jiang114514s/OmniEdge
+> curl -s -o /dev/null -w '%{http_code}\n' https://gitcode.com/jiang114/OmniEdge
+> curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
+>   https://gitcode.com/jiang114/OmniEdge/raw/main/README.md
+> ```
+
+
 ```
+
+> **观察时间 2026-12-01；2026-12-03 的文档复核环境没有外网（`web_fetch` 对该 URL 超时），
+> 上面三条本次未重测**，属于"当时为真、需联网复核"的断言。复核命令：
+> `curl -sI <url> | head -1`（期望 200）；若返回 404/403 说明仓库路径或可见性变了。
 
 ## 2. 写权限：只有所有者
 
@@ -27,6 +52,10 @@ https://raw.gitcode.com/jiang114/OmniEdge/raw/main/README.md -> 200（正文可�
 | 修改已有文件 / 删除分支 | ❌ | ❌ | ✅ |
 
 实测：匿名调用写接口 `PUT /contents/...` 返回 **401**（被拒）。
+
+> 同上：**2026-12-01 观察，2026-12-03 复核环境无外网，未重测。**
+> 复核命令：`curl -s -o /dev/null -w '%{http_code}\n' -X PUT https://api.github.com/repos/jiang114514s/OmniEdge/contents/README.md`
+> （期望 401；401 表示"无凭证"，而不是"无权限"）。
 
 分支保护（GitHub `main`）：
 

@@ -66,11 +66,20 @@ int main(int argc, char** argv) {
     report(true, "加载 .omniex 模型");
 
     std::vector<float> batched;
+    // 批路径计数的快照：必须在 prefill 之前取，之后做差。
+    // 这是 docs/ci-gates.md 原则 3 的直接落实 —— 只比 logits 抓不到
+    // "批路径根本没跑、其实是循环 decode"这种退化，必须断言走的是哪条路。
+    const int64_t batch_before = runner.stats().batch_gemv_calls;
+    const int64_t serial_before = runner.stats().serial_gemv_calls;
     if (!runner.prefill(tokens.data(), static_cast<int>(tokens.size()), &batched)) {
         ++g_sites; ++g_fail;
         std::printf("  [FAIL] prefill 返回 false\n");
         return finish();
     }
+    const int64_t batch_delta = runner.stats().batch_gemv_calls - batch_before;
+    const int64_t serial_delta = runner.stats().serial_gemv_calls - serial_before;
+    std::printf("batch_gemv_calls +%lld   serial_gemv_calls +%lld\n",
+                static_cast<long long>(batch_delta), static_cast<long long>(serial_delta));
 
     // 逐 token 路径：reset 后自己喂
     runner.reset(0);
@@ -101,5 +110,39 @@ int main(int argc, char** argv) {
     report(batched.size() == step.size(), "批量与逐 token 的 logits 长度相同");
     report(max_diff < 1e-3, "批量 prefill 与逐 token 的 logits 差 < 1e-3", buf);
     report(arg_b == arg_s, "两条路径 argmax 相同", buf);
+
+    // ---- 原则 3：证明这次 prefill 真的走了批路径 ----
+    // 只有当 prompt 长度 >= 2 时"批"才有意义；长度 1 时批/逐行本来就是同一件事。
+    //
+    // 注意这里用 report(true, ...) 而不是 g_skip++：单 token 不是"没测到"，
+    // 而是"这个场景下批路径断言不适用"，属于**适用性豁免**，
+    // 不是闸门缺口。用 SKIP 会让 `--tokens 5` 这种正常调用在 CI 里报红。
+    char cbuf[240];
+    std::snprintf(cbuf, sizeof(cbuf),
+                  "batch_gemv_calls=+%lld  serial_gemv_calls=+%lld  (prompt_len=%zu)",
+                  static_cast<long long>(batch_delta),
+                  static_cast<long long>(serial_delta), tokens.size());
+    if (tokens.size() >= 2) {
+#if defined(__AVX2__)
+        // AVX2 构建：融合批 kernel 存在，prefill 必须走批路径、且不能有任何退化。
+        report(batch_delta > 0, "prefill 走了批路径（batch_gemv_calls 增加）", cbuf);
+        report(serial_delta == 0, "prefill 没有退化成逐行（serial_gemv_calls 未增加）", cbuf);
+#else
+        // 标量构建：**没有**融合批 kernel，prefill 必然逐行。
+        //
+        // 这一点是加断言时被实测暴露出来的（ci_cpp 的标量构建报
+        // batch=+0 serial=+14）。它不是 bug，是事实：批化的收益来自
+        // AVX2 融合 kernel，标量路径本来就没有。所以断言要按构建能力分岔，
+        // 而不是假装标量也该走批 —— 那样测试会撒谎。
+        std::printf("  [INFO] 标量构建：无融合批 kernel，prefill 逐行是预期行为\n");
+        report(serial_delta > 0, "标量构建下 prefill 逐行处理（batch_gemv_calls 为 0）", cbuf);
+        report(batch_delta == 0, "标量构建下不虚报批路径计数", cbuf);
+#endif
+    } else {
+        // 断言"单 token 时两个计数都不动" —— 这仍然是一条真断言，
+        // 而且能抓住"T==1 也被错误计进批路径"的记账 bug。
+        report(batch_delta == 0 && serial_delta == 0,
+               "prompt 只有 1 个 token，批/逐行是同一件事，不计数（计数口径正确）", cbuf);
+    }
     return finish();
 }

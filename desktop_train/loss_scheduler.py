@@ -264,8 +264,31 @@ class CombinedLoss(Custom_Loss_Interface):
 # 5. 画图：raw / EMA / 线性拟合 / 残差
 # ---------------------------------------------------------------------------
 def plot_loss_curve(losses: Sequence[float], ema: Optional[Sequence[float]],
-                    out_path: str, title: str = "OmniEdge training loss") -> str:
-    """四面板图，输出 PNG。matplotlib 延迟导入（服务器/CI 无 GUI 也能跑）。"""
+                    out_path: str, title: str = "OmniEdge training loss",
+                    eval_steps: Optional[Sequence[int]] = None,
+                    holdout_ce: Optional[Sequence[float]] = None,
+                    train_clean_ce: Optional[Sequence[float]] = None,
+                    bayes_floor: Optional[float] = None,
+                    train_floor: Optional[float] = None) -> str:
+    """四面板图，输出 PNG。matplotlib 延迟导入（服务器/CI 无 GUI 也能跑）。
+
+    **为什么要把留出集也画上（v0.11.0-dev.13）**
+
+    只画 `step_loss` / `ema` 时，图里那条线的终点是**训练 batch 的 loss**，
+    它含 15% 误标的噪声，天然比真正的泛化指标（留出集 CE）高 0.2~0.3 nats。
+    结果是：看图看到终点 1.21，读报告却看到 0.9620，读者会以为是两回事。
+
+    所以现在同时画：
+      * `raw loss`   —— 每个 batch 的原始损失（灰细线，抖动就该看得见）
+      * `EMA loss`   —— 同一条的指数滑动平均（蓝粗线，趋势）
+      * `holdout CE` —— 留出集交叉熵（绿线，**这才是"学到了没有"**）
+      * `train CE`   —— 干净标签下的训练集交叉熵（橙线，和 holdout 同口径可比）
+      * 两条虚线     —— 贝叶斯留出下界 / 噪声训练下界，用来判断"是否过拟合或欠拟合"
+
+    只有把这几条放在一起，"整体略抬高但下降明显"才有可判读的含义：
+    曲线终点**高于下界**说明留有余量（不是贴着下界过拟合），
+    而两条实线都**明显下降**说明确实在学。
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -276,20 +299,41 @@ def plot_loss_curve(losses: Sequence[float], ema: Optional[Sequence[float]],
     slope, intercept, r2 = fit_line(sm)
     pred = slope * x + intercept
 
-    fig, ax = plt.subplots(2, 1, figsize=(9, 7), gridspec_kw={"height_ratios": [3, 1]})
-    ax[0].plot(x, raw, color="#bbbbbb", linewidth=0.8, label="raw loss")
-    ax[0].plot(x, sm, color="#1f77b4", linewidth=2.2, label="EMA loss")
+    fig, ax = plt.subplots(2, 1, figsize=(10, 7.5), gridspec_kw={"height_ratios": [3, 1]})
+    ax[0].plot(x, raw, color="#bbbbbb", linewidth=0.8, label="raw batch loss", zorder=1)
+    ax[0].plot(x, sm, color="#1f77b4", linewidth=2.2, label="EMA (batch loss)", zorder=3)
     ax[0].plot(x, pred, color="#d62728", linestyle="--", linewidth=1.2,
-               label="linear fit  R^2=%.4f" % r2)
-    ax[0].set_ylabel("loss")
+               label="linear fit  R$^2$=%.4f" % r2, zorder=2)
+
+    # 评估曲线：横轴是 optimizer step，和上面的 batch 曲线同一条 x 轴，
+    # 所以直接用 eval_steps 作 x（不是从 0 重新编号）。
+    if eval_steps is not None and holdout_ce is not None:
+        ex = np.asarray(eval_steps, dtype=np.float64)
+        ax[0].plot(ex, np.asarray(holdout_ce, dtype=np.float64),
+                   color="#2ca02c", linewidth=2.0, marker="o", markersize=2.5,
+                   label="held-out CE (generalisation)", zorder=4)
+    if eval_steps is not None and train_clean_ce is not None:
+        ex = np.asarray(eval_steps, dtype=np.float64)
+        ax[0].plot(ex, np.asarray(train_clean_ce, dtype=np.float64),
+                   color="#ff7f0e", linewidth=1.6, linestyle="-.",
+                   label="train CE (clean labels)", zorder=4)
+
+    if bayes_floor is not None:
+        ax[0].axhline(bayes_floor, color="#9467bd", linestyle=":", linewidth=1.3,
+                      label="Bayes held-out floor %.4f" % bayes_floor)
+    if train_floor is not None:
+        ax[0].axhline(train_floor, color="#8c564b", linestyle=":", linewidth=1.3,
+                      label="noise train floor %.4f" % train_floor)
+
+    ax[0].set_ylabel("loss (nats)")
     ax[0].set_title(title)
-    ax[0].legend(loc="upper right")
+    ax[0].legend(loc="upper right", fontsize=8)
     ax[0].grid(alpha=0.3)
 
     ax[1].plot(x, sm - pred, color="#2ca02c", linewidth=1.0)
     ax[1].axhline(0, color="#999999", linewidth=0.8)
     ax[1].set_xlabel("optimizer step")
-    ax[1].set_ylabel("residual")
+    ax[1].set_ylabel("EMA residual")
     ax[1].grid(alpha=0.3)
 
     fig.tight_layout()

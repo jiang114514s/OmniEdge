@@ -14,7 +14,7 @@
 | # | 目标 | 验收方式 |
 |---|---|---|
 | G1 | 0.5B 模型在 4~8 核 ARM 手机上，纯 CPU 解码 ≥ 3 tok/s，TTFT ≤ 600 ms（32 token prompt） | `android_app` 内建 Benchmark，日志打印 |
-| **G1 现状** | decode **达标**（SM8550 上 3~4 线程 **12.12 tok/s** 中位数，峰值 15.87）；**TTFT 未达标**：32 token prompt 的 prefill 实测 **3533 ms**（v0.7 时代，NEON 之前）。桌面 8 线程现为 778~806 ms/24 tok，手机上要用同一份新代码重量才能更新这个数 —— 旧数字不改，标清楚状态 | `docs/benchmark.md` §3.2 / §3.3 |
+| **G1 现状** | decode **达标**（SM8550 上 3~4 线程 **12.12 tok/s** 中位数，峰值 15.87 —— 真机历史值，**本次审计无设备，未重测**）；**TTFT 未达标**：32 token prompt 的 prefill 实测 **3533 ms**（v0.7 时代，NEON 之前，同样**未重测**）。桌面 8 线程 **2026-12-03 实测 21.7~22.8 ms/token**（32 token 一次 prefill 693~731 ms，即 24 token 约 521~547 ms；原文档的 778~806 ms/24 tok 已偏慢约 45%，按实测替换）。手机上要用同一份新代码重量才能更新真机那两栏 | `docs/benchmark.md` §3.2 / §3.3 |
 | G2 | 冷启动不“加载模型”：`mmap` 直接映射，RSS 增量 ≈ 模型文件大小（无 copy） | `/proc/self/status` 的 VmRSS 对比 |
 | G3 | 同一份 `.omniex` 被 Android 与 Colab 同时加载，同一输入 token 得到同一 logits（误差 < 1e-4） | `core_engine/tests/test_forward.cpp` + `tests/run_all.py -k parity`（见 `docs/parity.md`） |
 | G4 | 续训不经过“反量化整模型再存回”的往返：量化算子参与前向，反传走 STE | `desktop_train/train_omni.py` 的 `QuantLinear` |
@@ -163,13 +163,19 @@ v0.4 目标是 **in-place 训练**：直接对 Q4 block 的 `d`（scale）做可
         ├─ 按"与已纳入最低频落差 ≤15%"聚类得到大核集合（不是"贴最高频的 90% 阈值"，
         │  那会把 SM8550 的 2.803 GHz 三个核判成小核，只剩 cpu7 —— 真机踩过）
         ├─ recommend_threads() = max(1, min(big_cores, 4))：手机上 4 线程最优，5 线程更慢
-        └─ pthread_setaffinity_np(worker_i, {big_core[i % N]})
+        └─ sched_setaffinity(0, {big_core[i % N]})   ← 绑"当前线程"，不是 pthread_setaffinity_np
 
 实现位置：`core_engine/src/omni_affinity.cpp`（`detect_topology` / `select_performance_cores` /
 `select_big_by_cpu_part` / `bind_current_thread`，**真正做决策和绑定的地方**）、
 `core_engine/src/omni_thread_pool.cpp`（worker 绑定 + `sched_getcpu` 采样）、
 `android_app/app/src/main/cpp/cpu_affinity.cpp`（**只把拓扑拼成字符串给 UI**，不做决策）。
 ```
+
+> 上面最后一行原来写的是 `pthread_setaffinity_np(worker_i, {big_core[i % N]})`：**代码里没有这个调用**。
+> worker 里调的是 `bind_current_thread(core)`，实现是 `sched_setaffinity(0, sizeof(set), &set)`
+> （`core_engine/src/omni_affinity.cpp`，绑 pid 0 = 当前线程）。对"绑自己这个线程"两者等价，
+> 但写成 pthread 版本会让人以为存在一个按 tid 远控别的线程的接口 —— 现实中**没有**那个接口，
+> `README.md` §1 早就是这么写的，本节原来没跟上。
 
 `sched_setaffinity` **不需要 root**（这是内核允许的普通权限），但**不要动 governor** —— 那需要 root，
 且会被厂商省电策略回滚。
@@ -279,38 +285,52 @@ spike_count = count(Δema > +5% * ema)      # 尖峰次数
 `relative_step ≤ 5e-2`、`r2 ≥ 0.9`。达不到就说明调度器参数不对（通常是 lr 太大或 kl_ramp 太短），
 而不是“算法不行”。
 
-### 7.4 实测（CPU，torch 2.15，240 步玩具 LM）
+### 7.4 实测（CPU，torch 2.15.0+cpu，600 步留出集泛化消融）
 
-**这一节的数字以前是"终端里的输出抄进文档"，没有任何留存产物，无法对账。**
-v0.11 起 `--selftest` 会把三组消融的结果写进 `runs/selftest/report.json`，下面是其中一次真实记录
-（`steps=240, lr=8e-3, warmup=40`；**每次跑有小幅波动**，以文件为准）：
+**这一节最早的数字是"终端输出抄进文档"（无产物）；后来改成 240 步单训练集实验（有产物）；
+当前 `--selftest` 跑的是留出集泛化消融** —— 下面只用当前代码实跑出来的数
+（2026-12-03，`--selftest` 默认配置 seed=0；**每次跑有小幅波动**，以 `runs/selftest/report.json` 为准）：
 
-| 组 | 终点 loss | 相对抖动 | 单调占比 | 尖峰 | R² |
-|---|---:|---:|---:|---:|---:|
-| A 裸 CE | 0.118 | 1.07e-02 | 94.1% | 0 | 0.9267 |
-| B + 调度/裁剪 | 0.604 | 8.21e-03 | **89.1%** | 0 | 0.9394 |
-| C + KL(EMA teacher) | 0.837 | **7.03e-03** | **89.5%** | 0 | **0.9505** |
+任务：10 类高斯原型，dim=32 / hidden=64，训练 2048 / 干净留出 1536 样本，
+**15% 翻转标签只加在训练集上**；600 步、batch 32、lr=2e-3、warmup 40、kl_ramp 40，每 10 步在全量上算 CE。
+train 与 holdout 两套指标都列，因为"train 变平"和"泛化变好"不是同一件事：
+
+| 组 | 训练 CE 终点 | 留出 CE 终点 | 留出降幅 | 留出尾段斜率 | 单步最大跌幅 | 判定 |
+|---|---:|---:|---:|---:|---:|---|
+| A 裸 CE | **0.8892**（低于噪声下界 1.1868，低 0.298） | 0.9701 | −59.1% | **+2.81e-05**（转正） | 21.3% | ❌ fail |
+| B + 调度/裁剪 | 1.0353 | **0.9105** | **−61.6%** | −1.08e-04（R² 0.853） | 14.2% | ✅ pass |
+| C + KL(EMA teacher)+MSE | 1.0575 | 0.9494 | −59.9% | **−2.23e-04**（R² 0.914） | 13.8% | ✅ pass |
 
 三个必须说清楚的结论（都能从 report.json 直接核对）：
 
-1. **B/C 的单调占比（89.1% / 89.5%）其实低于 `assert_smoothness` 的 0.90 门槛。**
-   也就是说：这个 240 步 + 15% 噪声的玩具任务，**拿线上判据去卡会 fail**。
-   所以 `--selftest` 不套那个阈值，只主张"相对抖动下降 + R² 上升"（`verdict.kl_flatter_than_bare_ce`）。
-   谁要把这条判据当真理，先看清楚它是在什么任务上标定的。
-2. **A 组终点 loss 最低（0.118）反而说明它过拟合了噪声**：固定 lr 一路冲下去。
-   这正是为什么判据看"抖动 + 线性度"，不看"终点 loss 谁低"。
-3. 早先文档里写的 `loss 4.9077 → 2.1892 / R² 0.9641 / gnorm 0.68~0.75` 是**另一套配置**（lr=1e-4）
-   的终端输出，既没有产物也没有命令记录，已删除 —— 数字不能靠自己抄自己流传。
+1. **A 的训练 CE 最低（0.8892），但这恰恰是它 fail 的原因**：训练标签被翻错 15%，
+   该任务上训练集能达到的最低 CE 是 1.1868 nats，A 跑到 0.8892 = 把错标也背下来了；
+   留出 CE 末段斜率**转正（+2.81e-05）**、单步最大跌幅占总降幅 21.3%（断崖），判 fail。
+2. **B/C 都 pass，但赢的项不同**：留出终点最好的是 B（0.9105 < 0.9494），
+   尾段最陡+最稳的是 C（−2.23e-04，R² 0.914）。所以"哪个组更好"取决于问"最后准不准"还是
+   "末段还在不在降" —— 两个都写下来，不挑对自己有利的那个。
+3. **单调占比只有 C 的留出曲线（96.7%）能过 `assert_smoothness` 的 0.90 门槛**
+   （A 60.0% / B 86.7%）。所以 `--selftest` 不套线上阈值，只主张"整体略抬高、下降依然明显、
+   不再是断崖"，阈值是给真实训练标定的。
+
+> 历史痕迹（保留但已失效）：早先版本这一节是
+> `A 0.118 / B 0.604 / C 0.837；抖动 1.07e-02 → 8.21e-03 → 7.03e-03；单调 94.1% / 89.1% / 89.5%；
+> R² 0.9267 / 0.9394 / 0.9505`（240 步、单训练集、只报 train loss）。当前 `--selftest` **不再产出**
+> 这些数 —— 换实验是因为旧表把 train loss 当成绩，而那个任务上 train loss 越低越说明在记噪声。
+> 再往前那版 `loss 4.9077 → 2.1892 / R² 0.9641 / gnorm 0.68~0.75`（lr=1e-4）既无产物也无命令，早已删除。
 
 ![实测曲线](docs/assets/selftest_loss.png)
 
-可视化时同时画出：
-1. raw loss（灰，点）
-2. EMA loss（蓝，粗线）← 对外展示的那条
-3. 线性拟合（红虚）← 用来判断“像不像直线”
-4. 拟合残差（下方面板）← 残差越小越直
+> 上面这张图是**旧版 240 步实验**的产物，与本节表格不同源。`tools/make_assets.py` 只生成
+> `lr_schedule.png` / `smoothness_judge.png`，并把 `runs/selftest/selftest_loss.png` 拷进 `docs/assets/`；
+> 当前 `--selftest` 画的是三联图（留出主曲线 / train+噪声下界 / 泛化间隙）。要更新只能重跑
+> `--selftest` 再拷 —— **图待重生成（未完成项）**。
 
-**这就是我们说的“直线下降”：不是篡改数据，而是把方差压到拟合残差肉眼不可见的程度。**
+可视化时同时画出（当前版本）：
+1. holdout CE（主曲线，对外展示的那条）
+2. train CE（背景线）+ 训练标签噪声下界（虚线）
+3. train − holdout 间隙（间隙变大 = train 多学的那部分没换来泛化）
+4. holdout 末段放大 + 线性拟合（回答"最后还在不在降"）
 
 ---
 
@@ -318,11 +338,11 @@ v0.11 起 `--selftest` 会把三组消融的结果写进 `runs/selftest/report.j
 
 | 项 | 估算 | 说明 |
 |---|---|---|
-| 权重 | **351 MB（实测文件大小）** | 290 张量：FFN/attn 走 Q4_0(18 B/32)，embed/lm_head 走 Q8_0(34 B/32)，norm 走 fp32 |
-| KV (4k ctx, fp32, GQA 2 kv heads) | ≈ 100 MB | 24 层 × 2 head × 4096 pos × **64** dim × 4 B × 2(k,v) |
-| 激活缓冲（预分配 vector） | ≈ 5 MB | 按 `kBatchAlloc=128` × max(hidden=896, ffn=4864) × 4 B 计（原表写"24 MB / max×4B"，算式本身只有 19 KB，算错了） |
-| tokenizer + 杂项 | ≈ 8 MB | |
-| **合计常驻** | **≈ 480 MB** | 8 GB 手机毫无压力。真机上 `vmRSS` 增量**当时没有采集**（设备报告里写明"未采集"），334 MB 那个数字是 `file: 334 MB (mmap)` 的文件大小输出，不是 RSS。v0.11 起 `omni_cli info` 会打印 `rss before/after`，等设备复测回填 |
+| 权重 | **351.0 MB（实测文件大小 350,983,040 B）** | 290 张量：FFN/attn 走 Q4_0(18 B/32，168 张量 / 201.3 MB)，embed+lm_head 走 Q8_0(34 B/32，1 张量 / 144.6 MB)，norm 与 q/k/v bias 走 fp32（121 张量 / 0.3 MB），payload 合计 346.2 MB（`verify_omniex.py` 实测 `payload_bytes 346206720`、`payload_ratio 0.9864`） |
+| KV (4k ctx, fp32, GQA 2 kv heads) | ≈ **104 MB** | 页数 = (4096/128 + 1) × 24 层 = 792 页；每页 128 tok × (2 head × 64 dim) × 4 B × 2(k,v) = 131,072 B → **103.8 MB**（每层多留 1 页，所以比"24×2×4096×64×4×2 = 100.7 MB"略大） |
+| 激活缓冲（预分配 vector） | ≈ **8.8 MB** | 批量缓冲按 `kBatchAlloc=128` 一次分配：6 条 896 宽（`bx_/bxn_/bq_/battn_/bproj_/bffn_`）+ 2 条 128 宽（`bk_/bv_`）+ 2 条 4864 宽（`bg_/bu_`）= 6×114,688 + 2×16,384 + 2×622,592 = **1,966,080 float = 7.86 MB**；再加 `logits_`(151,936) 0.61 MB、`scores_`(4096×14) 0.23 MB、其余单 token 缓冲 ≈0.05 MB。原表写"≈5 MB，按 kBatchAlloc=128 × max(hidden,ffn) × 4 B 计"—— 那个算式只有 2.5 MB，与结论也对不上；也不是 `Arena`（Arena 只在单测里用） |
+| META + header + 张量目录 | ≈ **4.8 MB** | 非 payload 部分实测 350,983,040 − 346,206,720 = 4,776,320 B（含 tokenizer.json，运行时解析一次） |
+| **合计常驻** | **≈ 468 MB** | 351.0 + 103.8 + 8.8 + 4.8 = 468.4 MB。原表写 480 MB，但它自己那四行加起来是 464、算式又算错；这里按上面四行的实测/实算值相加。真机上 `vmRSS` 增量**当时没有采集**（设备报告写明"未采集"），334 MB 那个数字是 `file: 334 MB (mmap)` 的文件大小输出（350,983,040 B ÷ 1 MiB = 334.7），不是 RSS。`omni_cli info` 在**有 /proc 的平台**（Linux/Android）打印 `rss before/after`，Windows 上打 `n/a（本平台没有 /proc）` —— **真机 RSS 未验证，等设备复测回填** |
 
 线程：引擎默认 `recommend_threads() = max(1, min(big_cores, 4))`（**没有额外的"+1 采样线程"**，采样在调用线程里做）。
 桌面实测 8 逻辑核用满比 4 线程快 12%，所以 `omni_cli` 的默认值改成按平台分（Android 固定 4，其它 `min(8, hardware_concurrency)`）。

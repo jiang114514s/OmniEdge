@@ -181,9 +181,38 @@ void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
     }
 
     // 2. QKV 投影：一次读权重，服务 T 个 token
-    matmul_batch(L[kAttnQ], bxn_.data(), bq_.data(), T, Q, H);
-    matmul_batch(L[kAttnK], bxn_.data(), bk_.data(), T, KV, H);
-    matmul_batch(L[kAttnV], bxn_.data(), bv_.data(), T, KV, H);
+    //
+    // v0.11.0-dev.31: T==1 时改走 matmul_group（与 layer_forward 一致）。
+    //
+    // 为什么：§9.32 实测 prefill(T=1) 比 decode(1) 慢 27.1%（134.70 vs 105.99 ms），
+    // 且差值在 prefix=32/128/512 下稳定（+23.4% / +14.6% / +18.4%），
+    // 说明与 attention 无关，是每层固定开销 × 24 层。
+    //
+    // 排除了两个猜测（都有实测）：
+    //   线程池派发   0.00-0.10 µs/次 × 168 次 = 最坏 0.017 ms   —— 不是
+    //   QKV 重复量化 1.6 µs × 3 × 24 = 0.115 ms              —— 不是
+    //
+    // 剩下的是 kernel 选择：这里是 3 次独立 matmul_batch（896/128/128 行），
+    // 而 layer_forward 用 matmul_group 把三块按张量分组、1152 行一次派发。
+    // k/v 只有 128 行，4 线程下每线程 32 行，摊不薄启动开销。
+    //
+    // 数值语义：两条路径都按行输出、行内串行累加，结果逐位相同
+    // （test_kernel_correctness / test_prefill_parity 会验证）。
+#if defined(OMNI_NO_T1_GROUP)
+    const bool t1_group = false;   // A/B 对照：强制回到旧路径
+#else
+    const bool t1_group = true;
+#endif
+    if (T == 1 && t1_group) {
+        const TensorView* ws[3] = {&L[kAttnQ], &L[kAttnK], &L[kAttnV]};
+        const int64_t rows[3] = {Q, KV, KV};
+        float* ys[3] = {bq_.data(), bk_.data(), bv_.data()};
+        matmul_group(ws, rows, 3, bxn_.data(), ys, H);
+    } else {
+        matmul_batch(L[kAttnQ], bxn_.data(), bq_.data(), T, Q, H);
+        matmul_batch(L[kAttnK], bxn_.data(), bk_.data(), T, KV, H);
+        matmul_batch(L[kAttnV], bxn_.data(), bv_.data(), T, KV, H);
+    }
 
     // 3. bias + RoPE + 写 KV
     for (int t = 0; t < T; ++t) {
@@ -239,8 +268,16 @@ void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
         rms_norm(bx_.data() + t * H, static_cast<const float*>(L[kFfnNorm].data),
                  bxn_.data() + t * H, H, 1e-6f);
     }
-    matmul_batch(L[kFfnGate], bxn_.data(), bg_.data(), T, F, H);
-    matmul_batch(L[kFfnUp], bxn_.data(), bu_.data(), T, F, H);
+    // gate/up 同理：T==1 时合成一次派发（4864 行 ×2 = 9728 行一次，而非两次）
+    if (T == 1 && t1_group) {
+        const TensorView* ws[2] = {&L[kFfnGate], &L[kFfnUp]};
+        const int64_t rows[2] = {F, F};
+        float* ys[2] = {bg_.data(), bu_.data()};
+        matmul_group(ws, rows, 2, bxn_.data(), ys, H);
+    } else {
+        matmul_batch(L[kFfnGate], bxn_.data(), bg_.data(), T, F, H);
+        matmul_batch(L[kFfnUp], bxn_.data(), bu_.data(), T, F, H);
+    }
     for (int t = 0; t < T; ++t) swiglu(bg_.data() + t * F, bu_.data() + t * F, bg_.data() + t * F, F);
     matmul_batch(L[kFfnDown], bg_.data(), bffn_.data(), T, H, F);
     for (int t = 0; t < T; ++t) vec_add(bx_.data() + t * H, bffn_.data() + t * H, H);
@@ -312,6 +349,16 @@ static void dequant_row_into(const TensorView& w, int64_t row, int64_t cols, flo
 // Q4_0 的"多 token 融合"kernel：每个权重 block 只解包一次，立刻服务 T 个 token，
 // 中间不落 rowbuf。相比"先 dequantize_row 再 dot_f32"，省掉了每行 896 个 float 的写+读。
 // 并行粒度仍然是行（行之间无依赖），线程内一次处理 4 行以摊销循环开销。
+// 【指针约定 —— 改这个函数前必须先读这段】
+// 这个函数用 **绝对行号**：内部按 `w + (row_offset + r) * nb` 取权重，
+// 所以调用方必须传 **张量起始指针**（wbase），而不是 `wbase + begin*nb`。
+//
+// 紧挨着的 matmul_batch_q4_int_avx2 恰好相反：它内部按 `w + r * nb` 取，
+// 所以调用方要传已经偏移过的 `wbase + begin*nb`。
+//
+// 两个相邻 kernel 用相反的约定，是个容易踩的坑（曾经差点把 int8 路径写成
+// 双重偏移，症状会是"开了 OMNI_INT_DOT 输出变成乱码、但不开时一切正常"）。
+// 这里把两种约定都写死在注释里，改动任一调用点时请一并核对。
 static void matmul_batch_q4_avx2(const block_q4_0* w, int64_t row_offset, int64_t n_rows,
                                  int64_t rows_global, int64_t cols,
                                  const float* X, float* Y, int64_t T) {
@@ -381,6 +428,9 @@ static inline float omni_hsum256(__m256 v) {
     return _mm_cvtss_f32(lo);
 }
 
+// 【指针约定】与上面的 matmul_batch_q4_avx2 **相反**：本函数内部按 `w + r * nb` 取权重，
+// 即把传进来的 w 当作"本次要算的第一行"。所以调用方必须传 `wbase + begin * nb`。
+// 行号只用于写回 Y（`row_offset + r`）。改动时请与上面的注释一起核对。
 static void matmul_batch_q4_int_avx2(const block_q4_0* w, int64_t row_offset, int64_t n_rows,
                                      int64_t rows_global, int64_t cols,
                                      const block_q8_0* XQ, const int32_t* XS,
@@ -437,6 +487,24 @@ static void matmul_batch_q4_int_generic(const block_q4_0* w, int64_t row_offset,
 
 void Qwen2Runner::matmul_batch(const TensorView& w, const float* X, float* Y,
                                int64_t T, int64_t rows, int64_t cols) const {
+    // 计数口径（docs/ci-gates.md 原则 3）：T==1 时"批"和"逐行"本来就是同一件事，
+    // 不计；T>=2 时三条路径分别记：整数批路径 / AVX2 融合路径 = batch，
+    // 落到最后的通用实现 = serial（它内部是逐行 dequant + dot）。
+    // 成员是 mutable，才能在 const 方法里累加。
+    if (T >= 2) {
+        if (w.dtype == DType::Q4_0 && T <= 8 && int_dot_enabled() && (cols % kQK) == 0) {
+            ++stats_.batch_gemv_calls;
+        } else if (w.dtype == DType::Q4_0 && T <= 8) {
+#if defined(__AVX2__)
+            ++stats_.batch_gemv_calls;
+#else
+            ++stats_.serial_gemv_calls;
+#endif
+        } else {
+            ++stats_.serial_gemv_calls;
+        }
+    }
+
     // ---- 整数路径优先（prefill 也吃这条）----
     if (w.dtype == DType::Q4_0 && T <= 8 && int_dot_enabled() && (cols % kQK) == 0) {
         const int64_t nb = cols / kQK;
@@ -573,6 +641,15 @@ void Qwen2Runner::matmul_group(const TensorView* const* ws, const int64_t* rows_
     // 为什么不是 1 行：整数 4 行 kernel 把 xq 的 32 字节 load 和 d 的转换摊给 4 个输出行，
     // 单行版本在这台机器上反而比浮点慢（实测 0.87 vs 0.71 ms / 4864×896）——
     // 单行时每块两次 fp16→f32 的转换占了三分之一的时间。
+    //
+    // 【注意：上面这条理由的"大头"已经不成立了】
+    // 那两次 fp16→f32 在 v0.11.0-dev.9 已换成 65536 项查表（见 omni_ops.cpp 的 fp16_scale，
+    // 实测内核 -15%~-24%）。所以必须重新标定 —— 已经标过：
+    //   tools/probe_batchrows.cpp，查表版内核，4864×896
+    //     1 行 0.709 ms / 2 行 0.732 / 4 行 0.663 / 8 行 0.640 / 16 行 0.657 / 32 行 0.648
+    //   8 行只比 4 行快 3.5%~4%，不构成改动理由。
+    // 结论：**仍然维持 4 行**。但别再用"fp16 转换占三分之一"来论证，
+    // 那个数字属于查表之前，现在是错的。
     //
     // 为什么按张量边界切：q/k/v 的 4 行组刚好不会跨张量（896/128/128 都是 4 的倍数），
     // 但这属于"格式巧合"，不能当契约用。所以这里显式按张量剩余行数截断，

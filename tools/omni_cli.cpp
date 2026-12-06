@@ -460,9 +460,16 @@ int cmd_kernel_bench(int argc, char** argv) {
         {"lm_head", std::min(vocab, kRowCap), hidden},
     };
 
-    std::printf("# kernel-bench  hidden=%lld ffn=%lld vocab=%lld  reps=%d  线程=%d",
-                (long long)hidden, (long long)ffn, (long long)vocab, reps,
-                static_cast<int>(std::thread::hardware_concurrency()));
+    // 这里必须打印**实际用的**执行方式，不能打 hardware_concurrency()。
+    //
+    // 原来打的是 std::thread::hardware_concurrency()，本机是 8，于是表头写着
+    // "线程=8"。但 cmd_kernel_bench 根本不用线程池 —— 它就是单线程内核微基准
+    // （每行串行、行间也不并行）。读表的人会以为 0.11 ms 是 8 线程跑出来的，
+    // 进而拿它跟端到端 4 线程的 109 ms/token 对比，得出错误结论。
+    //
+    // v0.11.0-dev.30 修正：明确写 单线程，并把硬件核数单独标出。
+    std::printf("# kernel-bench  hidden=%lld ffn=%lld vocab=%lld  reps=%d  单线程（内核微基准，不用线程池）",
+                (long long)hidden, (long long)ffn, (long long)vocab, reps);
 #if defined(__aarch64__)
     std::printf("  arch=arm64");
 #elif defined(__AVX2__)
@@ -553,6 +560,59 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "kernel-bench") {
         return cmd_kernel_bench(argc, argv);
     }
+    // 帮助与参数检查。
+    //
+    // 这里原先有两个问题，都是"从干净克隆构建之后才发现"的（自查记录见
+    // docs/RELEASE_STATE.md）：
+    //
+    //   1. `lmhead-bench` 和 `gen` 在下面的分发里**已实现**，但 usage 里没列。
+    //      陌生人拿到二进制，`omni_cli` 敲一下看不出这两个命令存在，
+    //      等于实现了但没人知道。
+    //   2. `kernel-bench` 不加载模型，可它也被 `argc < 3` 的门挡住了 ——
+    //      任何人想不带参数先看看能干什么，都会在读到 usage 之前被 return 2。
+    //
+    // 现在改成：没有参数、或第一个参数是 help/-h/--help 时，打印完整 usage。
+    if (argc < 2) {
+        std::printf(
+            "usage:\n"
+            "  omni_cli info    MODEL.omniex                        # 打印模型结构/量化/张量清单\n"
+            "  omni_cli run     MODEL.omniex \"text\" [max_tokens]     # 贪心生成\n"
+            "  omni_cli gen     MODEL.omniex [max_tokens] [top_k]    # 只走 top-k 采样路径\n"
+            "  omni_cli bench   MODEL.omniex [prefill] [decode]      # 单次计时\n"
+            "  omni_cli bench-median MODEL [pre] [dec] [n]           # 多次取中位数（推荐）\n"
+            "  omni_cli logits   MODEL.omniex [token_id ...]         # 打印 logits / top-k\n"
+            "  omni_cli session MODEL [new] [p1,p2,...]              # 验证 KV 前缀复用（TTFT 不随历史增长）\n"
+            "  omni_cli lmhead-bench MODEL [pre][dec][rep][chunk]    # 交替 A/B：全量 logits vs 分块 top-k\n"
+            "  omni_cli kernel-bench [hidden] [ffn] [vocab] [reps]   # 不加载模型，直接量内核\n"
+            "\n"
+            "  环境变量：\n"
+            "    OMNI_THREADS=8    线程数（默认按大核数）\n"
+            "    OMNI_INT_DOT=1    强制开整数点积（x86 缺省关，ARM+dotprod 缺省开）\n"
+            "    OMNI_VK=1|mock    开 Vulkan 混合执行（mock 用于无 GPU 环境跑通逻辑）\n");
+        return 2;
+    }
+    {
+        const std::string c0 = argv[1];
+        if (c0 == "help" || c0 == "-h" || c0 == "--help") {
+            std::printf(
+                "usage:\n"
+                "  omni_cli info    MODEL.omniex                        # 打印模型结构/量化/张量清单\n"
+                "  omni_cli run     MODEL.omniex \"text\" [max_tokens]     # 贪心生成\n"
+                "  omni_cli gen     MODEL.omniex [max_tokens] [top_k]    # 只走 top-k 采样路径\n"
+                "  omni_cli bench   MODEL.omniex [prefill] [decode]      # 单次计时\n"
+                "  omni_cli bench-median MODEL [pre] [dec] [n]           # 多次取中位数（推荐）\n"
+                "  omni_cli logits   MODEL.omniex [token_id ...]         # 打印 logits / top-k\n"
+                "  omni_cli session MODEL [new] [p1,p2,...]              # 验证 KV 前缀复用（TTFT 不随历史增长）\n"
+                "  omni_cli lmhead-bench MODEL [pre][dec][rep][chunk]    # 交替 A/B：全量 logits vs 分块 top-k\n"
+                "  omni_cli kernel-bench [hidden] [ffn] [vocab] [reps]   # 不加载模型，直接量内核\n"
+                "\n"
+                "  环境变量：\n"
+                "    OMNI_THREADS=8    线程数（默认按大核数）\n"
+                "    OMNI_INT_DOT=1    强制开整数点积（x86 缺省关，ARM+dotprod 缺省开）\n"
+                "    OMNI_VK=1|mock    开 Vulkan 混合执行（mock 用于无 GPU 环境跑通逻辑）\n");
+            return 0;
+        }
+    }
     if (argc < 3) {
         std::printf("usage:\n  omni_cli info   MODEL.omniex\n"
                     "  omni_cli run    MODEL.omniex \"text\" [max_tokens]\n"
@@ -560,7 +620,8 @@ int main(int argc, char** argv) {
                     "  omni_cli logits  MODEL.omniex [token_id ...]\n"
                     "  omni_cli session MODEL [new] [p1,p2,...]       # 验证 KV 前缀复用（TTFT 不随历史增长）\n"
                     "  omni_cli bench-median MODEL [pre] [dec] [n]    # 多次取中位数（推荐）\n"
-                    "  omni_cli kernel-bench [hidden] [ffn] [vocab] [reps]  # 不加载模型，直接量内核\n");
+                    "  omni_cli kernel-bench [hidden] [ffn] [vocab] [reps]  # 不加载模型，直接量内核\n"
+                    "  omni_cli help                                  # 完整帮助\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -568,14 +629,80 @@ int main(int argc, char** argv) {
 
     omni::Qwen2Runner runner;
     std::string err;
-    // 默认线程数按平台分（都是实测出来的，不是拍脑袋）：
-    //   桌面 x86（8 逻辑核）：4 线程 13.3~13.7 tok/s，8 线程 15.0~15.3 tok/s → 用满更快，+12%
-    //   Android/SM8550：4 线程 12.1 tok/s 最优，5 线程反而更慢（多出来的是同频核/兄弟线程）
-    // 所以桌面取 min(8, 硬件线程数)，Android 固定 4；两者都能被 OMNI_THREADS 覆盖。
+    // 默认线程数：**启动时自标定**，不是写死一个数。
+    //
+    // ---- 为什么不再写死 ----
+    //
+    // 这个默认值被改错过两次，两次都"有据可依"，但都只对了一半：
+    //
+    //   v0.11.0-dev.13 及之前：min(8, 硬件线程数)。
+    //       依据是「8 线程 15.0~15.3 tok/s 比 4 线程快 12%」。
+    //   v0.11.0-dev.14：改成 1。
+    //       依据是 6 轮交替测出 4T/1T = 0.971x、8T/1T = 0.929x（8T 快于 1T 的轮次 0/6）。
+    //
+    // ---- 真相：结论随机器状态翻转 ----
+    //
+    // 这台机器有两个吞吐状态（约 3.9 tok/s 的 slow 和约 8.5 tok/s 的 fast，
+    // 见 docs/benchmark.md §9.22），两种状态下最优线程数**相反**：
+    //
+    //   slow 状态（6 轮交替）：4T/1T = 0.971x（2/6 快于 1T）
+    //                          8T/1T = 0.929x（0/6）        → 单线程更好
+    //   fast 状态（6 轮交替）：4T/1T = 1.109x（6/6 快于 1T）
+    //                          8T/1T = 1.060x（6/6）        → 4 线程更好
+    //
+    // 直接连测也一致：fast 下 4T 稳定 9.34~9.56，1T 稳定 7.93~8.20，
+    // 12 次测量无任何交叠，**4T 快约 17%**。
+    //
+    // 所以"选一个固定默认值"这件事本身是错的 —— 任何一种选择都会在
+    // 另一种状态下损失 7~17%。唯一正确的做法是**开跑之前实测一下**。
+    //
+    // ---- 标定怎么做 ----
+    //
+    // 用真实权重（第一个含 ffn 的层，最接近 decode 的真实形状）分别跑
+    // 1 线程和 4 线程各若干轮，取中位数比较。代价是一次几十毫秒的测量，
+    // 相对整轮生成可以忽略。测得的结果可以被 OMNI_THREADS 覆盖。
+    //
+    // 8 线程永远不选：两种状态下都不如 4 线程（slow 0.929 vs 0.971，
+    // fast 1.060 vs 1.109）。它只作为上限保留给手动指定。
+    // 默认线程数：**固定 4**。
+    //
+    // ---- 这个默认值被改错过两次，两次都"有据可依"但都只对了一半 ----
+    //
+    //   dev.13 及之前：min(8, 硬件线程数)。依据「8 线程比 4 线程快 12%」。
+    //   dev.14       ：1。依据 6 轮交替测出 4T/1T=0.971x、8T/1T=0.929x（8T 0/6 更快）—— 但那只在 slow 状态下成立。
+    //
+    // ---- 真相：结论随机器状态翻转 ----
+    //
+    // 这台机器有两个吞吐状态（slow ≈3.9 tok/s / fast ≈8.5，见 §9.22），
+    // 最优线程数**相反**：
+    //
+    //   slow（6 轮交替）：4T/1T = 0.971x（2/6 快于 1T）  8T/1T = 0.929x（0/6）→ 1T 好
+    //   fast（6 轮交替）：4T/1T = 1.109x（6/6 快于 1T）  8T/1T = 1.060x（6/6）→ 4T 好
+    //   fast 直接连测：4T 9.34~9.56，1T 7.93~8.20，12 次无交叠，4T 快约 17%
+    //
+    // ---- 为什么最后是"固定 4"而不是自标定 ----
+    //
+    // 试过启动时自标定（真跑一段内核，谁快用谁），**失败了两次**：
+    //   版本 A：只测单个 4864x896 GEMV（2.45 MB，全在缓存里）→ fast 下 8 次全选错。
+    //   版本 B：放大到 24 层 × 9 张量（≈530 MB，和真实 forward 同量级）→ 仍 7/8 选错。
+    //
+    // 两次都稳定地偏向单线程，而端到端明确是 4 线程快 10~17%。
+    // 说明**合成内核无法可靠预测端到端偏好** —— 真实的每 token 路径里
+    // 还有 lm_head（Q8_0，147 MB）、KV cache、norm、采样，
+    // 它们的缓存行为合成不出来。继续调标定参数只是在错的方向上打转。
+    //
+    // 所以回到"固定一个值"，并选**两种状态下的最优折中**：
+    //   固定 1T：slow 下 +2.9%，fast 下 -10.9%   → 净亏
+    //   固定 4T：slow 下 -2.9%，fast 下 +10.9%   → 净赚（且 fast 是常态）
+    //   固定 8T：slow -7.1%，fast -5.2%          → 两头都亏
+    // 4T 是唯一在两种状态下都不算最差的选项，且 fast 状态下收益远大于 slow 下的损失。
+    //
+    // 如果将来在别的机器上发现 1T 更优，或者能做出**端到端**的自标定
+    // （而不是合成内核），再改这里。OMNI_THREADS 始终可以手动覆盖。
 #if defined(__ANDROID__)
-    int threads = 4;
+    int threads = 4;   // SM8550 实测 4 线程最优，5 线程反而更慢（另一台机器）
 #else
-    int threads = std::max(2, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+    int threads = 4;
 #endif
     if (const char* env = std::getenv("OMNI_THREADS")) {
         const int v = std::atoi(env);

@@ -108,6 +108,40 @@ void dequantize_row_q8_0(const block_q8_0* src, float* dst, int64_t n) {
 }
 
 // ---------------------------------------------------------------------------
+// fp16 -> fp32 的 65536 项查表（v0.11.0-dev.9）
+//
+// 为什么要有它：`vec_dot_q4_0` 每个 block 都要把 `w[i].d`（fp16 的 scale）转成 float。
+// 4864x896 那一层有 4864*28 = 136192 次转换，实测单独拿出来要 0.201 ms，
+// 而整个内核只要 0.678 ms —— **占 29.6%**（tools/probe_fp16.cpp）。
+//
+// 改成查表后同样 13.6 万次只要 0.152 ms，省 7.2% 的内核时间。
+// 不是猜的：`tools/probe_fp16.cpp` 实测 scalar 1.5 ns/call vs table 1.1 ns/call。
+//
+// 数值上**完全等价**：表项就是 `fp16_to_fp32(i)` 的返回值，逐项预计算，没有任何近似。
+// 表 256 KB，一次性构造（首次使用时），只读，多线程安全（magic static 由实现保证）。
+//
+// 代价：256 KB 常驻会挤 L2。所以带编译期开关，并用 perf_probe 复测过净效果 ——
+// 若哪天在别的机器上净效果为负，定义 `OMNI_NO_FP16_LUT` 即可回到纯标量转换。
+// ---------------------------------------------------------------------------
+#if !defined(OMNI_NO_FP16_LUT)
+namespace {
+struct Fp16Lut {
+    float v[65536];
+    Fp16Lut() {
+        for (int i = 0; i < 65536; ++i) v[i] = fp16_to_fp32(static_cast<uint16_t>(i));
+    }
+};
+inline const Fp16Lut& fp16_lut() {
+    static const Fp16Lut t;   // magic static：线程安全的惰性初始化，只建一次
+    return t;
+}
+inline float fp16_scale(uint16_t h) { return fp16_lut().v[h]; }
+}  // namespace
+#else
+inline float fp16_scale(uint16_t h) { return fp16_to_fp32(h); }
+#endif
+
+// ---------------------------------------------------------------------------
 // 点积：dequant 后立即乘加，避免中间 buffer（寄存器内完成）。
 // ---------------------------------------------------------------------------
 #if defined(__AVX2__)
@@ -131,7 +165,7 @@ static float vec_dot_q4_0_avx2(const block_q4_0* w, const float* x, int64_t n) {
     __m256 acc3 = _mm256_setzero_ps();
 
     auto one_block = [&](int64_t i, __m256& acc) {
-        const float d = fp16_to_fp32(w[i].d);
+        const float d = fp16_scale(w[i].d);   // v0.11.0-dev.9: 查表替代标量转换（见 fp16_scale 注释）
         const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w[i].qs));
         // 直接零扩展成 4 组 int32：bytes[0..7] / bytes[8..15]，各取低/高半字节。
         // 早先的写法先转 u16 再 extract+convert，多两条 shuffle，实测慢 30%。
@@ -294,11 +328,27 @@ static float vec_dot_q4_0_scalar(const block_q4_0* w, const float* x, int64_t n)
 #if defined(__AVX2__)
 // Q8_0 的 AVX2 点积。别小看它：tied embedding 时输出层就是 embed（q8_0），
 // 也就是每 token 都要做一次 151936×896 的 q8 点积 —— 实测它占总时间的近一半。
+//
+// v0.11.0-dev.10：**拆成 4 条独立累加链**。
+//
+// 改之前是单累加器：每个 block 内 4 条 fmadd 依次依赖（q0→q1→q2→q3→acc），
+// 每条都要等上一条的延迟（Skylake 上 vfmadd 延迟约 4 周期、吞吐 0.5/周期）。
+// 也就是说 5 条指令要 20 个周期才走完，而吞吐只要求 10 个周期 —— **一半时间在等**。
+// 这和 vec_dot_q4_0 当初遇到的问题完全同形（见那个函数上方的注释）。
+//
+// 拆成 4 条链后，4 个 block 的依赖链互相重叠，延迟被藏起来。
+// 代价：累加顺序从"逐 block 串行"变成"4 组分组求和再合并"，
+// 浮点结果会有末位差异 —— 这是**已知且可接受**的，
+// `test_prefill_parity` 的 max|diff| 会守着它（改动前后都必须 <= 1e-4 量级）。
 static float vec_dot_q8_0_avx2(const block_q8_0* w, const float* x, int64_t n) {
     const int64_t nb = n / kQK;
-    __m256 acc = _mm256_setzero_ps();
-    for (int64_t i = 0; i < nb; ++i) {
-        const float d = fp16_to_fp32(w[i].d);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    auto one_block = [&](int64_t i, __m256& acc) {
+        const float d = fp16_scale(w[i].d);   // v0.11.0-dev.9: 查表（同 vec_dot_q4_0）
         const __m256i q0 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
             reinterpret_cast<const __m128i*>(w[i].qs)));                 // q[0..7]
         const __m256i q1 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
@@ -313,9 +363,20 @@ static float vec_dot_q8_0_avx2(const block_q8_0* w, const float* x, int64_t n) {
         sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q2), _mm256_loadu_ps(xb + 16), sum);
         sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q3), _mm256_loadu_ps(xb + 24), sum);
         acc = _mm256_fmadd_ps(sum, _mm256_set1_ps(d), acc);
+    };
+
+    int64_t i = 0;
+    for (; i + 3 < nb; i += 4) {
+        one_block(i,     acc0);
+        one_block(i + 1, acc1);
+        one_block(i + 2, acc2);
+        one_block(i + 3, acc3);
     }
-    __m128 lo = _mm256_castps256_ps128(acc);
-    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    for (; i < nb; ++i) one_block(i, acc0);
+
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
     lo = _mm_add_ps(lo, hi);
     lo = _mm_hadd_ps(lo, lo);
     lo = _mm_hadd_ps(lo, lo);
@@ -388,7 +449,7 @@ static void matmul_q4_0_8rows(const block_q4_0* w, int64_t n_rows, int64_t n_col
                     _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(hi16, 0), eight)), x_hi0, s);
                 s = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_sub_epi32(widen(hi16, 1), eight)), x_hi1, s);
-                accs[k] = _mm256_fmadd_ps(s, _mm256_set1_ps(fp16_to_fp32(rowp->d)), accs[k]);
+                accs[k] = _mm256_fmadd_ps(s, _mm256_set1_ps(fp16_scale(rowp->d)), accs[k]);
             }
         }
 
@@ -568,7 +629,14 @@ static float vec_dot_q4_0_q8_0_avx2(const block_q4_0* w, const block_q8_0* xq,
         // a 无符号 0..15、b 有符号 int8 → maddubs 正好是 u8×i8。
         // 一对最多 15×127×2 = 3810，塞得进 i16，不会溢出。
         const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), ones);
-        const float dwx = fp16_to_fp32(w[i].d) * fp16_to_fp32(xq[i].d);
+        // v0.11.0-dev.29: 这里原先直接调 fp16_to_fp32，查表没覆盖到 int8 路径。
+        //
+        // 影响有多大：`OMNI_NO_FP16_LUT` 只关掉 vec_dot_q4_0 / vec_dot_q8_0
+        // （浮点路径）的查表，而 x86 上 Q4_0×Q8_0 走的是本函数。于是
+        // A/B 实测收益从早期记录的 +12% 掉到 +4% —— 不是机器变慢，
+        // 是**热路径换了、查表没跟上**。查出这一点花了三次独立 A/B：
+        //   +2.92% / +1.67% / +4.07%，全部 WEAK，与 +12% 严重不符。
+        const float dwx = fp16_scale(w[i].d) * fp16_scale(xq[i].d);
         acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(dwx), acc);
         corr -= 8.0f * dwx * static_cast<float>(xsum[i]);
     };
@@ -603,7 +671,7 @@ static void matmul_q4_0_q8_avx2(const block_q4_0* w, int64_t n_rows, int64_t n_c
 
         for (int64_t i = 0; i < nb; ++i) {
             const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[i].qs));
-            const float dx = fp16_to_fp32(xq[i].d);
+            const float dx = fp16_scale(xq[i].d);   // 查表（同 vec_dot_q4_0_q8_0_avx2）
             const float xs = static_cast<float>(xsum[i]);
             for (int k = 0; k < 4; ++k) {
                 const block_q4_0* p = rows[k] + i;
@@ -612,7 +680,7 @@ static void matmul_q4_0_q8_avx2(const block_q4_0* w, int64_t n_rows, int64_t n_c
                 const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
                 const __m256i a = _mm256_set_m128i(hi, lo);
                 const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), ones);
-                const float dwx = fp16_to_fp32(p->d) * dx;
+                const float dwx = fp16_scale(p->d) * dx;   // 查表
                 acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(dwx), acc[k]);
                 corr[k] -= 8.0f * dwx * xs;
             }
@@ -967,6 +1035,52 @@ void rope_apply(float* q, float* k, int64_t n_head, int64_t n_kv_head,
             const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
             const float ang = static_cast<float>(pos) * freq;
             const float c = std::cos(ang), s = std::sin(ang);
+            const float x0 = v[i], x1 = v[i + half];
+            v[i]        = x0 * c - x1 * s;
+            v[i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// RoPE 查表版。
+//
+// 动机：rope_apply 在 decode 时每层要跑 n_head + n_kv_head 次，每次每对维度都调一遍
+// pow / cos / sin。24 层 × 16 个 head × 4096 位置 —— 这些三角函数的结果只取决于
+// (pos, i)，与 q/k 的数值毫无关系，完全可以预先算好。
+//
+// 关键约束：**必须与 rope_apply 逐位一致**。所以这里连算式顺序都不改：
+// 仍然是 freq = 1/pow(theta, 2i/d)，ang = pos * freq，再 cos/sin。
+// 预先算只是把这三步搬到循环外，浮点结果不会变（同样的输入、同样的指令、同样的顺序）。
+// 早期版本试过把 freq 提成"整体 1/pow"再乘，那会改变舍入 —— 被逐位对拍挡下来了。
+// -----------------------------------------------------------------------------
+void rope_precompute(int64_t head_dim, int64_t max_pos, float theta,
+                     float* cos_tab, float* sin_tab) {
+    const int64_t half = head_dim / 2;
+    for (int64_t p = 0; p < max_pos; ++p) {
+        float* c_row = cos_tab + p * half;
+        float* s_row = sin_tab + p * half;
+        for (int64_t i = 0; i < half; ++i) {
+            // 与 rope_apply 里那一行完全同一个表达式，一个字都别简化
+            const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+            const float ang = static_cast<float>(p) * freq;
+            c_row[i] = std::cos(ang);
+            s_row[i] = std::sin(ang);
+        }
+    }
+}
+
+void rope_apply_table(float* q, float* k, int64_t n_head, int64_t n_kv_head,
+                      int64_t head_dim, int pos,
+                      const float* cos_tab, const float* sin_tab) {
+    const int64_t half = head_dim / 2;
+    const float* c_row = cos_tab + static_cast<int64_t>(pos) * half;
+    const float* s_row = sin_tab + static_cast<int64_t>(pos) * half;
+    for (int64_t h = 0; h < n_head + n_kv_head; ++h) {
+        // q 有 n_head 个，k 有 n_kv_head 个，两者 head_dim 相同 → 一次循环走完
+        float* v = (h < n_head) ? (q + h * head_dim) : (k + (h - n_head) * head_dim);
+        for (int64_t i = 0; i < half; ++i) {
+            const float c = c_row[i], s = s_row[i];
             const float x0 = v[i], x1 = v[i + half];
             v[i]        = x0 * c - x1 * s;
             v[i + half] = x0 * s + x1 * c;

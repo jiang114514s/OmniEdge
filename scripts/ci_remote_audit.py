@@ -30,17 +30,24 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 API = "https://api.github.com/repos/jiang114514s/OmniEdge"
 
 # (路径, 期望字节数, 期望行数, 说明)
 # 期望值是"正确版本"的指纹。回滚后的旧版会在字节数上立刻暴露。
+#
+# ⚠ 手填数字一定会漂移（两类事故都发生过：代码改了清单没改 → 误报 DIFF；
+#   清单改了代码回滚 → 误报 OK）。所以这里保留期望值只为了"人可读"，
+#   **真判据是 sha256**：跑一次 `--update` 就把 docs/ci-manifest.lock 重新生成，
+#   那份 lock 里有每个文件的 sha256，比对的是字节本身而不是我们手抄的数字。
 MANIFEST = [
     # ---- 测试入口：回滚后是 19763 B / 485 行（12 条用例，缺 --with-cpp）
     ("tests/run_all.py",                          27482, 636, "16 条用例 + --with-cpp/-k/--list"),
@@ -50,29 +57,36 @@ MANIFEST = [
     ("scripts/ci_cpp.py",                         41241, 826, "C++ 闸门（三方对账 + bench 审计 + --bench 入口）"),
     ("scripts/ci_parity.py",                       9954, 222, "真实 0.5B numpy<->C++ 端到端"),
     ("scripts/ci_selftest.py",                     4680, 139, "闸门自检"),
+    ("scripts/ci_remote_audit.py",                29686, 621, "远端内容闸门（sha256 lock + 双后端）"),
     ("tests/test_kernel_parity.py",               15257, 319, "kernel 级对拍"),
-    # ---- C++ 测试
-    ("core_engine/tests/test_kernel_correctness.cpp", 30456, 0, "算子/分页KV/分块argmax/matmul_topk(G组5条)"),
-    ("core_engine/tests/test_ops.cpp",             11010, 0, "基础算子 + [CHECK-SITES]"),
-    ("core_engine/tests/test_hybrid.cpp",          11224, 0, "混合后端 / 标定 / mock GPU"),
-    ("core_engine/tests/test_exp_accuracy.cpp",     5936, 0, "exp 近似函数级判据"),
-    ("core_engine/tests/test_lmhead_topk.cpp",      4018, 102, "分块 top-k 等价性"),
-    ("core_engine/tests/test_forward.cpp",          5358, 0, "前向：avx2 vs 标量（原 [OK]x0）"),
-    ("core_engine/tests/test_prefill_parity.cpp",   4554, 0, "prefill vs 逐 token（原 [OK]x0）"),
-    # ---- 核心源码（本版修复的主体）
-    ("core_engine/src/omni_ops.cpp",              49256, 0, "含 exp 近似 / matmul_topk_parallel / 派发计数"),
-    ("core_engine/include/omni/omni_ops.h",        7644, 0, "含 omni_exp_approx / kernel_call_count"),
-    ("tools/bench_p1.cpp",                        12458, 0, "8 行批量 vs 逐行 A/B（校验->参数->计时）"),
-    ("core_engine/src/omni_graph.cpp",            38447, 0,   "Qwen2 forward（行数不计）"),
-    ("core_engine/src/omni_thread_pool.cpp",      11289, 0,   "工作窃取 + blocks_done_ 收口"),
-    ("core_engine/src/omni_hybrid.cpp",            8833, 0,   "标定独立临时缓冲"),
+    # ---- C++ 测试（断言来源）
+    ("core_engine/tests/test_kernel_correctness.cpp", 30456, 567, "算子/分页KV/分块argmax/matmul_topk(G组5条)"),
+    ("core_engine/tests/test_ops.cpp",            11010, 235, "基础算子 + [CHECK-SITES]"),
+    ("core_engine/tests/test_hybrid.cpp",         11224, 228, "混合后端 / 标定 / mock GPU"),
+    ("core_engine/tests/test_exp_accuracy.cpp",    5936, 132, "exp 近似函数级判据"),
+    ("core_engine/tests/test_lmhead_topk.cpp",     4018, 102, "分块 top-k 等价性"),
+    ("core_engine/tests/test_forward.cpp",         5358, 124, "前向：avx2 vs 标量（原 [OK]x0）"),
+    ("core_engine/tests/test_prefill_parity.cpp",  4554, 105, "prefill vs 逐 token（原 [OK]x0）"),
+    # ---- 内核
+    ("core_engine/src/omni_ops.cpp",              49256, 1122, "含 exp 近似 / matmul_topk_parallel / 派发计数"),
+    ("core_engine/include/omni/omni_ops.h",        7644, 135, "含 omni_exp_approx / kernel_call_count"),
+    ("core_engine/src/omni_thread_pool.cpp",      12477, 284, "工作窃取 + 净工作耗时判串行"),
+    ("core_engine/include/omni/omni_thread_pool.h", 7511, 135, "kDispatchUs=20us 实测固定开销"),
+    ("core_engine/src/omni_graph.cpp",            38447, 833, "Qwen2 forward"),
+    ("core_engine/src/omni_hybrid.cpp",            8833, 203, "标定独立临时缓冲"),
+    # ---- bench / 探针
+    ("tools/bench_p1.cpp",                        12458, 264, "8 行批量 vs 逐行 A/B"),
+    ("tools/bench_p2.cpp",                        12206, 255, "派发开销（直通/真派发分开断言）"),
+    ("tools/probe_dispatch.cpp",                   3261, 84,  "派发成本 vs 块数"),
+    ("tools/probe_dispatch2.cpp",                  2213, 48,  "唤醒延迟累积假设的证伪"),
     # ---- 文档
     ("docs/parity.md",                             5607, 150, "精度口径（1.5e-02 已作废）"),
-    ("docs/incidents.md",                         17952, 470, "8 条真实事故（INC-001..008，含三类假门谱系）"),
-    ("docs/ci-gates.md",                           7705, 198, "闸门体系：6 原则 + 3 条测量纪律"),
-    ("docs/perf/profile_decode.md",               23724, 418, "decode 剖析 + P1 两层结论（三方复现对照）"),
+    ("docs/incidents.md",                         17952, 470, "8 条真实事故（INC-001..008）"),
+    ("docs/ci-gates.md",                           7705, 199, "闸门体系：6 原则 + 3 条测量纪律"),
+    ("docs/ci-manifest.lock",                      5322, 174, "sha256 判据（本文件亦受审计）"),
+    ("docs/perf/profile_decode.md",               27905, 514, "decode 剖析 + P1 两层结论 + P2 派发开销"),
     # ---- 版本
-    ("VERSION",                                      13, 1,   "0.11.0-dev.6\n"),
+    ("VERSION",                                      13, 1,   "0.11.0-dev.7\n"),
 ]
 
 
@@ -350,6 +364,55 @@ def fetch_text(path: str, ref: str | None, token: str | None) -> bytes:
     return base64.b64decode(blob["content"])
 
 
+# ---------------------------------------------------------------------------
+# 清单锁（docs/ci-manifest.lock）
+#
+# 为什么不再只靠上面那张手填表：期望值只要是人抄的，就一定会漂。
+# 我们撞过两类对称的漂移，方向相反、危害不同：
+#   代码改了、清单没改 -> 审计报 DIFF -> 去查一个不存在的代码问题（假警报）；
+#   清单改了、代码回滚 -> 审计报 OK   -> 放行一个旧版本（假通过，更危险）。
+# 两种都源于同一件事：**期望值和被期望的东西是两份独立的副本**。
+#
+# lock 把"期望"变成"上一次确认过的字节的 sha256"：
+#   * 只有一处真值（lock 文件），代码里那张表降级为"人可读的提示"；
+#   * 更新必须显式 `--update`，并在 diff 里暴露——谁改了期望值，commit 里看得见；
+#   * lock 本身也受审计（远端 lock == 本地 lock），改 lock 不能偷偷改。
+LOCK_PATH = "docs/ci-manifest.lock"
+
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def build_lock(root: Path) -> dict:
+    """按 MANIFEST 的路径列表，从**本地工作区**读真实字节，生成 lock 内容。"""
+    files = []
+    for path, _size, _lines, note in MANIFEST:
+        p = root / path
+        if not p.exists():
+            raise FileNotFoundError("本地缺文件，拒绝生成 lock: %s" % path)
+        b = p.read_bytes()
+        files.append({"path": path, "bytes": len(b), "lines": b.count(b"\n"),
+                      "sha256": sha256_bytes(b), "note": note})
+    return {
+        "generated_by": "python scripts/ci_remote_audit.py --update",
+        "count": len(files),
+        "files": files,
+    }
+
+
+def load_lock(root: Path):
+    """读本地 lock；不存在返回 None（老仓库/首次接入）。"""
+    p = root / LOCK_PATH
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def render_lock(lock: dict) -> str:
+    return json.dumps(lock, ensure_ascii=False, indent=1) + "\n"
+
+
 def _is_access_error(exc: Exception) -> bool:
     """限流 / 鉴权 / 网络：都属于"没验成"，不是"验失败"。"""
     if isinstance(exc, urllib.error.HTTPError):
@@ -363,9 +426,52 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", default=None, help="把结果写成 JSON")
     ap.add_argument("--backend", default="github", choices=sorted(BACKENDS),
                     help="托管平台；gitcode 目前 blocked（401），会以 exit 2 明确报出")
+    ap.add_argument("--update", action="store_true",
+                    help="按本地工作区重新生成 docs/ci-manifest.lock（显式动作，会打印 diff）")
+    ap.add_argument("--no-lock", action="store_true",
+                    help="忽略 lock，只用 MANIFEST 里的期望字节数（退化为旧行为）")
     ap.add_argument("--token-env", default=None,
                     help="凭证环境变量名（默认按后端取：GH_TOKEN / GITCODE_TOKEN）")
     args = ap.parse_args(argv)
+
+    root = Path(__file__).resolve().parent.parent
+
+    # --update：按本地工作区重写 lock，并**打印每一处变化**。
+    # 之所以要打印而不是静默写入：改期望值这个动作本身就是需要被看见的，
+    # 它应该出现在 commit diff 和 CI 日志里，而不是"顺手刷一下"。
+    if args.update:
+        old = load_lock(root)
+        new = build_lock(root)
+        old_map = {e["path"]: e for e in (old or {}).get("files", [])}
+        print("[lock] 生成 %s（%d 个文件）" % (LOCK_PATH, new["count"]))
+        if not old:
+            print("[lock] 首次生成（此前没有 lock）")
+        changed = 0
+        for e in new["files"]:
+            prev = old_map.get(e["path"])
+            if prev is None:
+                print("  + %-46s %7d B  %4d 行  (新增)" % (e["path"], e["bytes"], e["lines"]))
+                changed += 1
+            elif prev.get("sha256") != e["sha256"]:
+                print("  ~ %-46s %7d -> %7d B  %4d -> %4d 行  sha %s -> %s"
+                      % (e["path"], prev.get("bytes", 0), e["bytes"],
+                         prev.get("lines", 0), e["lines"],
+                         str(prev.get("sha256"))[:12], e["sha256"][:12]))
+                changed += 1
+        for gone in sorted(set(old_map) - {e["path"] for e in new["files"]}):
+            print("  - %-46s (从清单移除)" % gone)
+            changed += 1
+        (root / LOCK_PATH).write_text(render_lock(new), encoding="utf-8", newline="\n")
+        print("[lock] 写入完成，%d 处变化" % changed)
+        return 0
+
+    lock = None if args.no_lock else load_lock(root)
+    lock_map = {e["path"]: e for e in (lock or {}).get("files", [])}
+    if lock:
+        print("[lock] %s：%d 个文件（真判据是 sha256，MANIFEST 的数字仅供参考）"
+              % (LOCK_PATH, lock.get("count", len(lock_map))))
+    else:
+        print("[lock] 没有 %s，退化为手填期望值 —— 建议跑一次 --update" % LOCK_PATH)
 
     cls, api, default_env = BACKENDS[args.backend]
     env_name = args.token_env or default_env
@@ -397,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results = []
     bad = 0
+    lock_mismatch = 0   # 远端 lock 与本地 lock 不一致：判据本身可疑
     blocked = 0   # 访问层问题（限流/鉴权）：既不是 OK 也不是 DIFF
     for path, size, lines, note in MANIFEST:
         try:
@@ -422,16 +529,70 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         n_lines = data.count(b"\n")
-        ok_size = len(data) == size
-        ok_lines = (lines == 0) or (n_lines == lines)
-        ok = ok_size and ok_lines
+        exp = lock_map.get(path)
+        if exp is not None:
+            # lock 在：**真判据是 sha256**。字节数/行数只用来生成人能读的说明，
+            # 不再参与判定 —— 手抄的数字漂了也不会造成假警报或假通过。
+            ok_size = len(data) == exp["bytes"]
+            ok_lines = True
+            ok = (sha256_bytes(data) == exp["sha256"])
+            size, lines = exp["bytes"], exp["lines"]
+        else:
+            ok_size = len(data) == size
+            ok_lines = (lines == 0) or (n_lines == lines)
+            ok = ok_size and ok_lines
         if not ok:
             bad += 1
+        if ok:
+            verdict = "OK  "
+        elif not ok_size and not ok_lines:
+            verdict = "DIFF(bytes+lines %d!=%d)" % (lines, n_lines)
+        elif not ok_size:
+            verdict = ("DIFF(sha/bytes)" if exp is not None else "DIFF(bytes)")
+        else:
+            verdict = "DIFF(lines %d!=%d)" % (lines, n_lines)
         print("%-48s %9d %9d %6d  %s  %s"
-              % (path, len(data), size, n_lines, "OK  " if ok else "DIFF", note))
+              % (path, len(data), size, n_lines, verdict, note))
         results.append({"path": path, "remote_bytes": len(data),
                         "expect_bytes": size, "remote_lines": n_lines,
                         "expect_lines": lines, "ok": ok})
+
+    # lock 自审：把 lock 文件本身也当成受管对象去远端取一次，与本地逐字节比。
+    # 这一步不写进 MANIFEST（否则 lock 要记录自己的 hash，循环），单独做。
+    if lock:
+        try:
+            remote_lock = backend.blob(LOCK_PATH, args.ref)
+            local_lock = (root / LOCK_PATH).read_bytes()
+            if sha256_bytes(remote_lock) != sha256_bytes(local_lock):
+                print("")
+                print("[lock] 不一致：远端 %s 与本地不同（远端 %d B / 本地 %d B）"
+                      % (LOCK_PATH, len(remote_lock), len(local_lock)))
+                print("       这意味着\"期望值\"被就地改过 —— 判据本身可疑，不能据此判定内容对错。")
+                lock_mismatch = 1
+        except KeyError:
+            print("")
+            print("[lock] 远端不存在 %s —— 首次接入需要先把它推上去" % LOCK_PATH)
+            lock_mismatch = 1
+        except Exception as exc:
+            print("[lock] 取不到远端 lock（%s）：跳过自审" % type(exc).__name__)
+
+    # 清单自检：MANIFEST 里手填的行数与 lock 记录不一致时，喊一声（不判失败）。
+    # 这就是上次"7705/7705 却 DIFF"那类问题的正面处理：手抄的东西会漂，
+    # 与其让它某天变成假警报，不如每次跑都顺手报出来。
+    stale = []
+    for path, size, lines, _note in MANIFEST:
+        exp = lock_map.get(path)
+        if exp is None:
+            continue
+        if exp["bytes"] != size or (lines != 0 and exp["lines"] != lines):
+            stale.append((path, size, exp["bytes"], lines, exp["lines"]))
+    if stale:
+        print("")
+        print("[lock] 提示：MANIFEST 里 %d 项手填值与 lock 不符（真判据是 sha256，不影响结果）："
+              % len(stale))
+        for p, sb, lb, sl, ll in stale:
+            print("         %-46s bytes %d -> %d%s" % (
+                p, sb, lb, ("，lines %d -> %d" % (sl, ll)) if sl else ""))
 
     print("")
     if bad:
@@ -458,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
                       ensure_ascii=False, indent=1)
         print("   结果已写入 %s" % args.json)
 
-    if bad:
+    if bad or lock_mismatch:
         return 1
     return 2 if blocked else 0
 
