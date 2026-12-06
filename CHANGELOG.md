@@ -2,6 +2,31 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.39] - 2026-12-06
+
+ci.yml 与源码无改动，只修一处文档措辞和一处发布脚本的真实缺陷。
+
+### 发布脚本在 CHANGELOG 缺小节时静默退回整个文件
+
+extract_release_notes(tag) 有三种返回标记：exact / allback-dev.N / whole-file。
+dev.39 没有对应的 CHANGELOG 小节，它退回了 **whole-file**，也就是 113,881 字符。
+
+GitHub 收下了（它的上限远高于此），但 GitCode 直接 400：
+The description is out of max length (65535 characters)。
+
+真实教训：whole-file 这个兜底**不该被当成正常路径**。它意味着「这个版本没有
+自己的说明」，而把整份 CHANGELOG 糊上去只是把问题延后到远端报错。
+现在的做法是——每个 dev 发出去之前必须有自己的一节，这条靠
+	est_release_notes_are_this_version_only 守。
+
+### docs_audit 把一个外部服务的错误串当成源码标识符
+
+CHANGELOG 里引用了 GitHub 日志接口返回的错误字符串，	est_docs_do_not_promise_missing_code
+把它识别成「文档提到但源码里找不到的标识符」，--strict 退出码 1。
+
+这条测试的设计是对的：它防的是文档里承诺了不存在的函数/类/参数。
+这里改成描述性中文，而不是放宽扫描规则 —— 放宽规则会让它以后再也抓不到真的问题。
+
 ## [0.11.0-dev.38] - 2026-12-06
 
 **CI 第一次真的全绿。** 五个 job（python / cpp / cli / parity / jni-hostcheck）全部

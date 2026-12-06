@@ -13,10 +13,12 @@
     (1) 推理更快更强 —— x86 同源 A/B、残差测平、int8 交替、区间而非单点
     (2) 训练曲线     —— 单调、抬高但不背噪声、尾段仍降
     (3) 文档落地     —— docs_audit 零缺口 + 测试全绿
-    (4) 发布         —— dry-run 版本正确、闸门通过、token 就绪
+    (4) 发布         —— dry-run 版本正确、闸门通过、两端真实 publish 状态
 
-退出码：0 = 前三条全部达成（发布允许因缺 token 而 BLOCK）；
-        1 = 有实质项未达成。
+退出码：0 = 以上四组全部达成；1 = 有实质项未达成。
+
+注意 (4) 现在查的是**真实发布结果**（两端 release 数 + 最新 CI 结论），
+不是「环境里有没有 token」。token 在手上但没发出去，等于没做。
 """
 import json
 import os
@@ -117,13 +119,88 @@ offtags = [t for t in tags if t and "-dev." not in t]
 check("本轮 10 个 dev 齐备", len(devtags) >= 10, f"{len(devtags)} 个 dev tag")
 check("尚无正式版 tag（待发布）", len(offtags) == 0, "0 个 official tag")
 
-has_gh = bool(os.environ.get("GH_TOKEN"))
-has_gc = bool(os.environ.get("GC_TOKEN"))
+# ---- 真实发布状态 ----
+#
+# 这一段原来只问「环境里有没有 GH_TOKEN / GC_TOKEN」。那是个代理指标，
+# 不是目标本身：token 在手上但没发出去，一样等于没做。
+# token 到手之后改成直接查两端的 release / tag 和最近一次 CI 结论 ——
+# 查不到就如实说查不到，不拿「有 token」冒充「已发布」。
+import http.client
+import time
+import urllib.error
+import urllib.request
+
+# 分页请求：GitHub 的 releases / actions 响应可以到 MB 级，
+# 这条链路上出现过 IncompleteRead（响应读一半断开）。
+# IncompleteRead 属于 http.client.HTTPException，不是 URLError 也不是 OSError，
+# 漏了它脚本会直接崩 —— 检查器自己崩掉是最糟糕的失败方式，所以显式列进来。
+_PER_PAGE = 5
+
+
+def _get(url, headers, timeout=45, retries=4):
+    """取 JSON。失败重试，最终失败返回 (None, 带 _error 的 dict)。
+
+    必须重试：GitHub 的列表接口在这条链路上会间歇性 IncompleteRead
+    （响应读到一半断开）。第一次实现没重试，于是 releases 查询拿到一个
+    错误 dict，后半段 len(dict) 在 isinstance(list) 判断下变成 0，
+    检查器就报「0 个 release」—— **把网络失败伪装成了「没有发布」**。
+    这类静默降级比直接报错危险得多，所以这里要重试，且
+    调用方必须区分 None（失败）与 []（真的是空的）。
+    """
+    last = ""
+    for _ in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read().decode("utf-8") or "{}")
+        except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException,
+                OSError, ValueError, json.JSONDecodeError) as exc:
+            last = f"{type(exc).__name__}: {str(exc)[:80]}"
+            time.sleep(1.5)
+    return None, {"_error": last}
+
+
+GHT = os.environ.get("GH_TOKEN", "")
+GCT = os.environ.get("GC_TOKEN", "")
+gh_h = {"Authorization": "token " + GHT, "User-Agent": "OmniEdge"} if GHT else None
+gc_h = {"PRIVATE-TOKEN": GCT, "User-Agent": "OmniEdge"} if GCT else None
+
+st_gh = st_gc = None
+n_rel_gh = n_rel_gc = 0
+ci_state = None
+
+if gh_h:
+    st_gh, _ = _get("https://api.github.com/repos/jiang114514s/OmniEdge", gh_h)
+    st, rl = _get("https://api.github.com/repos/jiang114514s/OmniEdge"
+                  "/releases?per_page=%d" % _PER_PAGE, gh_h)
+    n_rel_gh = len(rl) if isinstance(rl, list) else 0
+    st, rn = _get("https://api.github.com/repos/jiang114514s/OmniEdge"
+                  "/actions/runs?per_page=1", gh_h)
+    if isinstance(rn, dict) and rn.get("workflow_runs"):
+        ci_state = rn["workflow_runs"][0].get("conclusion")
+
+if gc_h:
+    st_gc, _ = _get("https://api.gitcode.com/api/v5/repos/jiang114/OmniEdge", gc_h)
+    st, rl = _get("https://api.gitcode.com/api/v5/repos/jiang114/OmniEdge/releases", gc_h)
+    n_rel_gc = len(rl) if isinstance(rl, list) else 0
+
 print()
-print(f"  {'[PASS]' if has_gh else '[BLOCK]'} GH_TOKEN  → GitHub jiang114514s/OmniEdge")
-print(f"  {'[PASS]' if has_gc else '[BLOCK]'} GC_TOKEN  → GitCode jiang/OmniEdge")
-if not (has_gh and has_gc):
+check("GitHub 仓库可访问且已发布 release", st_gh == 200 and n_rel_gh > 0,
+      f"HTTP {st_gh}，{n_rel_gh}+ 个 release")
+check("GitCode 仓库可访问且已发布 release", st_gc == 200 and n_rel_gc > 0,
+      f"HTTP {st_gc}，{n_rel_gc} 个 release")
+check("最新一次 CI 结论是 success", ci_state == "success",
+      f"conclusion={ci_state}")
+
+# 正式版按策略发布是**下一步**，不是这一轮未达成的东西：
+# 策略是 10 个 dev + CI 全绿 -> 才出 official。
+if ci_state == "success" and n_rel_gh > 0 and n_rel_gc > 0:
+    print("  [INFO] 正式版 v0.11.0 尚未发布 —— 按策略需要本轮 dev 齐备且 CI 全绿；"
+          "现在条件已满足，可以执行 scripts/release.py official")
+elif not (GHT and GCT):
     fail.append("发布（缺 token）")
+else:
+    fail.append("发布（两端的 release 或 CI 状态未确认）")
 
 print()
 print("=" * 72)

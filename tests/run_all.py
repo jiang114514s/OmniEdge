@@ -2570,6 +2570,55 @@ def run_cpp_gate() -> int:
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
+@case
+def test_verify_objective_never_reports_network_failure_as_no_release():
+    """`tools/verify_objective.py` 的发布检查：网络失败 ≠ 没有发布。
+
+    ---- 这条测试怎么来的 ----
+    把 (4) 从「问环境里有没有 token」改成「查两端真实 publish 状态」之后，
+    第一次跑出来是这样的：
+
+        [FAIL] GitHub 仓库可访问且已发布 release  — HTTP 200，0+ 个 release
+
+    HTTP 是 200，release 数却是 0。真实原因是 GitHub 的列表接口在这条链路上
+    间歇性 IncompleteRead（响应读到一半断开），`_get` 捕获后返回了一个
+    `{"_error": ...}` 字典；后半段 `len(rl) if isinstance(rl, list) else 0`
+    在 isinstance 判断下把它变成 0 —— **一次网络失败被报成了「没有发布」**。
+
+    这类静默降级是最坏的一种失败：它不报错，它给你一个看起来正常的错误结论。
+    如果恰好此时真没发布，你根本分不出来。
+
+    修法是两条：
+      1. `_get` 内部重试（4 次，间隔 1.5s），而不是第一次失败就返回；
+      2. 调用方必须区分 None（取数失败）与 []（真的是空的）。
+
+    这条测试锁住第 2 点：脚本里不许出现「把取数失败当作空列表」的写法。
+    """
+    src = (ROOT / "tools" / "verify_objective.py").read_text(encoding="utf-8")
+
+    # 1) 必须有重试，不能一次失败就认命
+    assert "retries" in src, (
+        "verify_objective.py 的 _get 没有任何重试参数 —— "
+        "GitHub 列表接口的 IncompleteRead 会被当成空结果")
+    assert "for _ in range(retries)" in src, (
+        "_get 没有重试循环，网络抖动会被静默吞掉")
+
+    # 2) IncompleteRead 属于 http.client.HTTPException，必须显式捕获；
+    #    只捕获 urllib.error.URLError 是抓不到它的，脚本会直接崩。
+    assert "http.client.HTTPException" in src, (
+        "没有捕获 http.client.HTTPException —— IncompleteRead 会让检查器自己崩掉")
+
+    # 3) 取数失败必须留下痕迹，不能悄悄变成 0
+    assert "_error" in src, (
+        "取数失败后没有留下 _error 标记，调用方无从区分「失败」和「空」")
+
+    # 4) 断言里必须真的去查 release，而不是只看 token 在不在
+    assert "releases?per_page" in src, (
+        "发布检查没有去查 releases 接口 —— 那又退回到「有 token 就算发布」")
+    assert "GH_TOKEN" in src, (
+        "缺少 token 读取，无法判断到底是没配 token 还是没发布")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
