@@ -1,11 +1,11 @@
 name: diag
 
-# 临时诊断 workflow：把 run_all.py 的完整失败输出抓出来。
+# 临时诊断 workflow：把 run_all.py 的失败点精确抓出来。
 #
 # 为什么需要它：GitHub 的 job log 下载端点对本次 token 返回
-# AuthenticationFailed（日志归档存储的鉴权问题，不是 token 权限问题），
-# 而 annotation 只给了 "Process completed with exit code 1"，没有具体错误。
-# 与其猜，不如让 CI 自己把错误贴到 annotation 里。
+# AuthenticationFailed（日志归档存储的鉴权问题），annotation 默认只给
+# "exit code 1"。第一次试的时候贴了最后 60 行 —— 结果全是通过的测试。
+# 这次改成只贴 FAIL / Traceback / 断言附近的行，并带上行号。
 #
 # 用完即删。
 
@@ -30,16 +30,28 @@ jobs:
           python converter/convert.py --model converter/tests/tiny_qwen \
             --out models/tiny.omniex --backend reference
           python converter/verify_omniex.py models/tiny.omniex --check-sha
-      - name: 跑 run_all 并把失败贴进 annotation
+      - name: 定位失败点
         run: |
           set +e
           python tests/run_all.py > /tmp/out.txt 2>&1
           rc=$?
           echo "run_all exit=$rc"
-          # 把最后 60 行逐行变成 ::error:: 注解，保证能在 API 里读到
-          tail -n 60 /tmp/out.txt | while IFS= read -r line; do
-            echo "::error::$line"
-          done
-          echo "---- full tail ----"
-          tail -n 120 /tmp/out.txt
+          echo "total lines: $(wc -l < /tmp/out.txt)"
+          echo "---- FAIL summary ----"
+          grep -n -E "失败|FAIL" /tmp/out.txt | head -20
+          echo "---- traceback context ----"
+          # 找到 Traceback 所在行，打印它前后各 25 行
+          tb=$(grep -n "Traceback" /tmp/out.txt | head -1 | cut -d: -f1)
+          if [ -n "$tb" ]; then
+            start=$((tb > 5 ? tb - 5 : 1))
+            end=$((tb + 30))
+            sed -n "${start},${end}p" /tmp/out.txt | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          else
+            # 没有 traceback，就贴全部 FAIL 行及其后 6 行
+            grep -n -A6 -E "^\s*(FAIL|失败|AssertionError)" /tmp/out.txt | head -60 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
           exit $rc
