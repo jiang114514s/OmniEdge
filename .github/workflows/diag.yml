@@ -1,0 +1,45 @@
+name: diag
+
+# 临时诊断 workflow：把 run_all.py 的完整失败输出抓出来。
+#
+# 为什么需要它：GitHub 的 job log 下载端点对本次 token 返回
+# AuthenticationFailed（日志归档存储的鉴权问题，不是 token 权限问题），
+# 而 annotation 只给了 "Process completed with exit code 1"，没有具体错误。
+# 与其猜，不如让 CI 自己把错误贴到 annotation 里。
+#
+# 用完即删。
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - name: 生成迷你模型
+        run: |
+          python converter/tests/make_tiny_model.py
+          python converter/convert.py --model converter/tests/tiny_qwen \
+            --out models/tiny.omniex --backend reference
+          python converter/verify_omniex.py models/tiny.omniex --check-sha
+      - name: 跑 run_all 并把失败贴进 annotation
+        run: |
+          set +e
+          python tests/run_all.py > /tmp/out.txt 2>&1
+          rc=$?
+          echo "run_all exit=$rc"
+          # 把最后 60 行逐行变成 ::error:: 注解，保证能在 API 里读到
+          tail -n 60 /tmp/out.txt | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          echo "---- full tail ----"
+          tail -n 120 /tmp/out.txt
+          exit $rc
