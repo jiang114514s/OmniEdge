@@ -2669,6 +2669,57 @@ def test_release_publishers_refuse_whole_file_notes():
         assert kind in pub, f"extract_release_notes 缺少 {kind} 这个来源标记"
 
 
+@case
+def test_gitcode_owner_is_never_defaulted_from_github_login():
+    """GitCode 的用户名必须显式配置，不能拿 GitHub 的 login 顶上。
+
+    ---- 这条测试怎么来的 ----
+    `release.py dev` 发 dev.42 时，GitHub 侧成功（release 201），
+    GitCode 侧却报：
+
+        远端仓库 jiang114514s/OmniEdge 不存在。
+        GitHub 侧 publish_release.py 会自动创建；GitCode 侧需要在网页上先建好仓库：
+          https://gitcode.com/jiang114514s  ->  新建仓库 OmniEdge
+
+    但仓库明明在 `jiang114/OmniEdge`，而且已经同步过好几轮。
+
+    根因是那一行：
+        os.environ.get("GC_OWNER", owner())
+
+    `owner()` 返回的是 **GitHub 的 login**（jiang114514s），
+    而同一个人的 GitCode 用户名是另一套（jiang114）。
+    默认值看起来是个贴心的兜底，实际是把「没配置」伪装成「配错了」——
+    报错信息还引导用户去一个根本不存在的地址建仓库。
+
+    现在改成 `gc_owner()`：没配 `GC_OWNER` 就抛 SystemExit，
+    并把两边的 login 都打出来，直接说明「这不是一回事」。
+    """
+    src = (ROOT / "scripts" / "release.py").read_text(encoding="utf-8")
+
+    # 1) 不能再有「默认成 owner()」的写法
+    assert 'os.environ.get("GC_OWNER", owner())' not in src, (
+        "release.py 又把 GC_OWNER 的默认值设成了 owner()（GitHub login）——"
+        "GitCode 上这个用户名不存在")
+
+    # 2) 必须有显式的 gc_owner() 辅助函数
+    assert "def gc_owner()" in src, "缺少 gc_owner() 辅助函数"
+
+    # 3) 没配置时必须明确报错，而不是静默用错值
+    i = src.find("def gc_owner()")
+    j = src.find("\ndef ", i + 10)
+    body = src[i:j if j > 0 else i + 1200]
+    assert "SystemExit" in body, (
+        "gc_owner() 在缺 GC_OWNER 时没有报错 —— 会带着错的用户名去发版")
+    assert "GC_OWNER" in body, "报错信息里要提到 GC_OWNER 这个变量名"
+
+    # 4) 所有 GitCode 发布调用点都必须走 gc_owner()
+    n_calls = src.count("--owner\", gc_owner()")
+    if n_calls == 0:
+        n_calls = src.count('"--owner", gc_owner()')
+    assert n_calls >= 1, (
+        "没有任何 GitCode 发布调用点使用 gc_owner()")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

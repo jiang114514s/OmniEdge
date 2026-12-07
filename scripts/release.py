@@ -74,6 +74,32 @@ def owner() -> str:
     return me["login"]
 
 
+
+
+def gc_owner() -> str:
+    """GitCode 的用户名。**不能**默认成 GitHub 的 login。
+
+    真实踩过：gitcode 侧原来写的是
+        gc_owner()
+    owner() 返回的是 GitHub 的 login（例如 jiang114514s），
+    而同一个人的 GitCode 用户名可能完全不同（例如 jiang114）。
+    于是发布时 GitCode 侧去找 /repos/jiang114514s/OmniEdge，404，
+    报「远端仓库不存在，请先去网页建仓库」—— 完全误导：仓库明明在，
+    只是查错了用户名。
+
+    所以这里必须显式配置 GC_OWNER；没配就报一个说清楚的话，
+    而不是拿 GitHub 的用户名去猜。
+    """
+    who = os.environ.get("GC_OWNER", "").strip()
+    if not who:
+        raise SystemExit(
+            "缺少 GC_OWNER：GitCode 的用户名和 GitHub 的登录名不是一回事。\n"
+            "  GitHub login : %s\n"
+            "  请设置 GC_OWNER 为你 GitCode 的用户名后重跑（例如 GC_OWNER=jiang114）。\n"
+            % owner())
+    return who
+
+
 def tags() -> list:
     """拉全部 release。
 
@@ -275,7 +301,7 @@ def cmd_dev() -> int:
     (ROOT / "VERSION").write_text("%s\n" % tag.lstrip("v"), encoding="utf-8")
     if os.environ.get("GC_TOKEN"):
         subprocess.call([sys.executable, str(ROOT / "scripts" / "publish_gitcode.py"),
-                         "--owner", os.environ.get("GC_OWNER", owner()),
+                         "--owner", gc_owner(),
                          "--repo", REPO, "--tag", tag,
                          "--title", "%s (dev)" % tag, "--notes-file", release_notes_file(tag)],
                         env=env)
@@ -399,7 +425,7 @@ def cmd_official() -> int:
         return rc
     if os.environ.get("GC_TOKEN"):
         subprocess.call([sys.executable, str(ROOT / "scripts" / "publish_gitcode.py"),
-                         "--owner", os.environ.get("GC_OWNER", owner()),
+                         "--owner", gc_owner(),
                          "--repo", REPO, "--tag", target, "--title", "OmniEdge %s" % target,
                          "--notes-file", release_notes_file(target)], env=env)
     (ROOT / "VERSION").write_text("%s\n" % target.lstrip("v"), encoding="utf-8")
