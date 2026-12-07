@@ -2,6 +2,33 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.42] - 2026-12-07
+
+按发布策略清掉了 4 个 CI 失败的开发版，正式版的前置条件第一次真正满足。
+
+### prune 的实际效果和它暴露的问题
+
+
+elease.py official 在发正式版前会逐个查本轮 dev 的 CI 结论。第一次跑就拦住了：
+
+`
+以下 dev 的 CI 不是全绿：v0.11.0-dev.37(failure), v0.11.0-dev.36(failure),
+v0.11.0-dev.6(failure), v0.11.0-dev.5(failure), v0.11.0-dev.2(failure)
+—— 先 prune 再发正式版
+`
+
+这条判据本身是之前补的（原来只查最新一次 CI，等于没查本轮）。现在它真的在起作用。
+
+逐个核对每个 tag 的 SHA 与 workflow_run 的 head_sha 后删掉 4 个
+（dev.37 在上一轮已删）。删完 0.11.0 名下剩 7 个 dev，不足 10 个，
+于是 official 再次拒绝 —— 这个行为是对的，不该绕过去。
+
+### 顺带确认：本地 tag 和远端 release 是两套东西
+
+本地有 34 个 0.11.0-dev.* tag，远端只剩 11 个。差的那些是历史上
+CI 失败、按策略删掉的。本地 tag 不删（它们是开发轨迹），远端 release 删
+（它们是发布承诺）。这两个数字本来就不该相等，status 子命令读的是远端。
+
 ## [0.11.0-dev.41] - 2026-12-06
 
 一条防护：发布脚本遇到 whole-file release notes 直接拒绝发送。
