@@ -2720,6 +2720,63 @@ def test_gitcode_owner_is_never_defaulted_from_github_login():
         "没有任何 GitCode 发布调用点使用 gc_owner()")
 
 
+@case
+def test_verify_objective_asserts_official_release_positively():
+    """正式版发出去之后，`verify_objective.py` 不能反过来说「没发布」。
+
+    ---- 这条测试怎么来的 ----
+    v0.11.0 真正发布之后重跑 verify_objective，得到：
+
+        [FAIL] 尚无正式版 tag（待发布）  — 0 个 official tag
+        达成 19 项，未达成 1 项
+
+    那一条是**发布之前**写的断言：
+
+        check("尚无正式版 tag（待发布）", len(offtags) == 0, "0 个 official tag")
+
+    它的语义是「现在还不该有正式版」。任务一完成，它就必然失败 ——
+    把「做完了」判成「没做完」。验收脚本里最不该有的就是这种断言。
+
+    同一屏还有一句残留的 `[INFO] 正式版 v0.11.0 尚未发布 ... 可以执行
+    scripts/release.py official`，在 20/20 达成的同一块输出里
+    仍告诉读者「尚未发布」。
+
+    现在两处都改成看实际状态：有正式版 tag 就断言「已打 tag」、
+    提示「已发布」；没有才说「尚未发布」。
+    """
+    src = (ROOT / "tools" / "verify_objective.py").read_text(encoding="utf-8")
+
+    # 1) 那条反向断言不能留着
+    assert 'check("尚无正式版 tag' not in src, (
+        "verify_objective.py 还留着「尚无正式版 tag」这条反向断言 ——"
+        "正式版一发布它就会失败")
+
+    # 2) 必须有正向断言
+    assert '"正式版 v0.11.0 已打 tag"' in src, (
+        "缺少「正式版已打 tag」的正向断言")
+
+    # 3) 提示语要分两种情况，不能无条件说「尚未发布」
+    #
+    # 定位必须找 **print 里** 的那一处。文件顶部的注释里也写了
+    # 「正式版 v0.11.0 尚未发布」这句话（用来说明历史行为），
+    # 只 find("尚未发布") 会命中注释，把注释当成待检代码。
+    i = src.find("尚未发布 —— 按策略需要本轮 dev 齐备")
+    assert i > 0, "提示语被删了（应当按状态分两种说法）"
+    seg = src[max(0, i - 700):i]
+    assert '"v0.11.0" in offtags' in seg, (
+        "「尚未发布」的提示没有先判 offtags —— 会在已发布时照打")
+    # 已发布的那一支也必须存在
+    assert "已发布（GitHub + GitCode 两端 release 均在线）" in src, (
+        "缺少「已发布」那一支的提示")
+
+    # 4) git 路径不能再写死（CI 的 Linux runner 上不存在）
+    assert 'git = r"C:\\Users\\Administrator\\.qoder-cn' not in src, (
+        "git 路径又被写死了")
+    assert "shutil.which(\"git\")" in src, (
+        "应当先用 shutil.which(\"git\") 找 git")
+    assert "import shutil" in src, "缺少 import shutil"
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

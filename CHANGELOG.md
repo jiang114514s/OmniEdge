@@ -763,6 +763,75 @@ release 页面上会糊成一大坨，读者找不到这个版本改了什么。
   dry_run_release.py                                 全部通过
   release notes 切分                                  98293 -> 3990 字符
   发版闸门                                              PASS
+## [0.11.0-dev.46] - 2026-12-07
+
+验收脚本里有一条**反向断言**，正式版一发出来它必然失败。
+
+0.11.0 真正发布之后重跑 erify_objective.py：
+
+`
+[FAIL] 尚无正式版 tag（待发布）  — 0 个 official tag
+达成 19 项，未达成 1 项
+`
+
+源头是：
+
+`python
+check("尚无正式版 tag（待发布）", len(offtags) == 0, "0 个 official tag")
+`
+
+它的语义是「现在还不该有正式版」。任务一完成就必然失败 ——
+把「做完了」判成「没做完」。验收脚本最不该有这种断言。
+
+同一屏还有一句残留提示：
+
+`
+[INFO] 正式版 v0.11.0 尚未发布 —— 现在条件已满足，可以执行 scripts/release.py official
+`
+
+它出现在「达成 20 项」的同一块输出里。这种残留比没有提示更坏：
+会让人以为结论不可信，或者以为还得再跑一次。
+
+两处都改成看实际状态：有正式版 tag 就断言「已打 tag」、提示「已发布」。
+
+同时修掉 git 路径写死的问题（C:\Users\Administrator\.qoder-cn\...
+在 CI 的 Linux runner 上不存在），改成先 shutil.which("git") 再走候选列表。
+
+配测试 	est_verify_objective_asserts_official_release_positively，
+负向对照：把旧断言植回去后测试准确失败。
+
+### 测试自身的第一个版本也是错的
+
+第一版测试用 src.find("尚未发布") 定位提示语，结果命中了文件顶部**注释**里
+同一句话，报「没有先判 offtags」——而代码其实是对的（if git and "v0.11.0" in offtags:）。
+
+改成定位真正的 print 语句（尚未发布 —— 按策略需要本轮 dev 齐备）后通过。
+教训：用一句话去 grep 它自己的历史说明，一定先命中说明。
+
+## [0.11.0-dev.45] - 2026-12-07
+
+publish_gitcode.py 增加 --skip-sync：只建 tag/release，不同步文件。
+
+GitCode 的 Contents API 一次只能提交一个文件。本仓库待同步 166 个文件，
+而这条出网链路上**单次 GitHub API 调用实测 205.7 秒**、	ags() 66.2 秒。
+于是 
+elease.py official 卡在 GitCode 同步步骤上跑了近 4 小时，
+进程累计 CPU 只有 0.6 秒 —— 它没有在计算，全在等网络。
+
+关键观察：**「创建 release」和「同步文件」是两件独立的事。**
+release 只依赖 tag 存在，不依赖工作树是最新的。所以这两件事不该被绑在一次
+长事务里 —— 一旦后者慢，前者就算已经做完也拿不到结果。
+
+拆开之后：
+
+`
+python scripts/publish_gitcode.py ... --skip-sync   # release 先落地（几秒）
+python scripts/publish_gitcode.py ...               # 文件慢慢补
+`
+
+0.11.0 正式版就是用这个开关先发出去的，GitCode 返回 200，
+body 3989 字符，和 GitHub 侧完全一致。
+
 ## [0.11.0] - 2026-12-06
 
 > 本轮 dev.1 … dev.31 中的 **dev.22 … dev.31 这 10 个**达到发布标准

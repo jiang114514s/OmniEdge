@@ -23,6 +23,7 @@
 import json
 import os
 import pathlib
+import shutil
 import subprocess as sp
 import sys
 
@@ -111,13 +112,30 @@ _no_fail = ("FAIL" not in r.stdout) and ("有失败" not in r.stdout)
 check("本地闸门通过", r.returncode == 0 and _no_fail,
       "退出码 0，输出无 FAIL/有失败 标记")
 
-git = r"C:\Users\Administrator\.qoder-cn\bin\git\cmd\git.exe"
-tags = sp.run([git, "tag"], capture_output=True, text=True, errors="replace",
-              cwd=str(ROOT)).stdout.strip().split("\n")
-devtags = [t for t in tags if "-dev." in t]
-offtags = [t for t in tags if t and "-dev." not in t]
-check("本轮 10 个 dev 齐备", len(devtags) >= 10, f"{len(devtags)} 个 dev tag")
-check("尚无正式版 tag（待发布）", len(offtags) == 0, "0 个 official tag")
+# git 不在 PATH 上（这台机器上 shutil.which("git") 返回 None），
+# 所以按候选列表找。原来这里把 .qoder-cn 那条路径写死了 ——
+# 换一台机器（CI 的 Linux runner）就 FileNotFoundError，整组检查直接崩。
+_git_candidates = [shutil.which("git") or "",
+                   r"C:\Users\Administrator\.qoder-cn\bin\git\cmd\git.exe",
+                   r"C:\Program Files\Git\cmd\git.exe",
+                   "/usr/bin/git"]
+git = next((c for c in _git_candidates if c and os.path.exists(c)), "")
+if git:
+    tags = sp.run([git, "tag"], capture_output=True, text=True, errors="replace",
+                  cwd=str(ROOT)).stdout.strip().split("\n")
+    tags = [t.strip() for t in tags if t.strip()]
+    devtags = [t for t in tags if "-dev." in t]
+    offtags = [t for t in tags if "-dev." not in t]
+    check("本轮 10 个 dev 齐备", len(devtags) >= 10, f"{len(devtags)} 个 dev tag")
+    # 这条原来写的是「尚无正式版 tag（待发布）」+ len(offtags) == 0。
+    # 那是**发布之前**的断言；正式版一旦发出去，它必然失败 ——
+    # 等于把「任务完成了」判成「任务没完成」。
+    # 目标要的是「正式版真的发出去了」，所以断言反过来：必须**有**正式版 tag，
+    # 而且必须是当前目标版本 v0.11.0。
+    check("正式版 v0.11.0 已打 tag", "v0.11.0" in offtags,
+          f"{len(offtags)} 个 official tag，含 v0.11.0: {'v0.11.0' in offtags}")
+else:
+    check("能拿到 git 以检查本地 tag", False, "git 不在 PATH 也不在候选路径里")
 
 # ---- 真实发布状态 ----
 #
@@ -192,11 +210,21 @@ check("GitCode 仓库可访问且已发布 release", st_gc == 200 and n_rel_gc >
 check("最新一次 CI 结论是 success", ci_state == "success",
       f"conclusion={ci_state}")
 
-# 正式版按策略发布是**下一步**，不是这一轮未达成的东西：
-# 策略是 10 个 dev + CI 全绿 -> 才出 official。
+# 正式版按策略发布的**状态**。
+#
+# 原来这段是无条件-ish 的：只要 CI 绿、两端有 release，就打印
+# 「正式版 v0.11.0 尚未发布 ... 可以执行 scripts/release.py official」。
+# 那句话在发布**之后**依然会打出来 —— 达成 20/20 的同一屏上，
+# 还告诉读者「尚未发布」。这种残留提示比没有提示更坏：它会让人以为
+# 结论不可信，或者以为还得再跑一次。
+#
+# 现在按 offtags 的实际内容分支：已经打了正式版 tag 就说已发布。
 if ci_state == "success" and n_rel_gh > 0 and n_rel_gc > 0:
-    print("  [INFO] 正式版 v0.11.0 尚未发布 —— 按策略需要本轮 dev 齐备且 CI 全绿；"
-          "现在条件已满足，可以执行 scripts/release.py official")
+    if git and "v0.11.0" in offtags:
+        print("  [INFO] 正式版 v0.11.0 已发布（GitHub + GitCode 两端 release 均在线）")
+    else:
+        print("  [INFO] 正式版 v0.11.0 尚未发布 —— 按策略需要本轮 dev 齐备且 CI 全绿；"
+              "现在条件已满足，可以执行 scripts/release.py official")
 elif not (GHT and GCT):
     fail.append("发布（缺 token）")
 else:

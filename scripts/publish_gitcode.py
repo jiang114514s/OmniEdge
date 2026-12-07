@@ -79,6 +79,14 @@ def main() -> int:
     ap.add_argument("--tag", default="")
     ap.add_argument("--title", default="")
     ap.add_argument("--notes-file", default="CHANGELOG.md")
+    # 只建 tag/release，不同步文件。
+    #
+    # 为什么需要：Contents API 一次只能提交一个文件，166 个文件在这条
+    # 出网链路上要跑几小时（实测单次 GitHub API 就要 200 秒）。
+    # 而「创建 release」和「同步文件」是两件独立的事 —— release 只依赖 tag。
+    # 拆开之后可以先让 release 落地，代码再慢慢补。
+    ap.add_argument("--skip-sync", action="store_true",
+                    help="只创建 tag/release，不逐个同步文件")
     args = ap.parse_args()
 
     token = os.environ.get("GC_TOKEN", "")
@@ -118,7 +126,7 @@ def main() -> int:
 
     changed = same = failed = 0
 
-    for p in pub.collect():
+    for p in ([] if args.skip_sync else pub.collect()):
         rel = p.relative_to(ROOT).as_posix()
         raw = p.read_bytes()
         url = repo_path + "/contents/" + urllib.parse.quote(rel)
