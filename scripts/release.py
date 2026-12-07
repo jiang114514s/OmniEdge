@@ -40,19 +40,27 @@ def gh(method: str, path: str, payload=None):
     token = os.environ.get("GH_TOKEN", "")
     if not token:
         raise SystemExit("缺少 GH_TOKEN")
-    req = urllib.request.Request(
-        GH_API + path, method=method,
-        data=json.dumps(payload).encode() if payload is not None else None,
-        headers={"Authorization": "token " + token,
-                 "Accept": "application/vnd.github+json",
-                 "User-Agent": "OmniEdge-release", "Content-Type": "application/json"})
+    body_bytes = json.dumps(payload).encode() if payload is not None else None
+
     # 网络层要重试：拉 release 列表时真的遇到过
     # http.client.IncompleteRead(374053 bytes read, 6619 more expected) ——
     # 一次瞬时抖动就让整个发版流程挂掉，没有道理。
+    #
+    # **Request 必须在循环内重建**。第一版把它建在循环外，于是重试复用的还是
+    # 同一个 Request 对象；一旦底层连接在 IncompleteRead 后进了坏状态，
+    # 后续重试照样失败，4 次全废，最后还是把网络抖动报成「拉取 release 列表失败」。
+    # 重建 Request 才能拿到新连接。
     last_err = None
-    for attempt in range(4):
+    for attempt in range(6):
+        req = urllib.request.Request(
+            GH_API + path, method=method, data=body_bytes,
+            headers={"Authorization": "token " + token,
+                     "Accept": "application/vnd.github+json",
+                     "Connection": "close",
+                     "User-Agent": "OmniEdge-release",
+                     "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=90) as r:
+            with urllib.request.urlopen(req, timeout=120) as r:
                 body = r.read()
                 return r.status, (json.loads(body) if body else {})
         except urllib.error.HTTPError as e:
@@ -100,16 +108,39 @@ def gc_owner() -> str:
     return who
 
 
+# 每页拉多少 release。
+#
+# 为什么不是 100：单个 release 对象实测 304 KB（其中 body 就是那一版的
+# release notes，长的能到 117 KB）。一次要 100 条 = 30 MB 的响应，
+# 在这条链路上反复 IncompleteRead —— 重试 6 次也过不去，因为**响应本身太大**，
+# 不是连接抖动。改成 30 条一页（约 9 MB/页），实际跑得通。
+_RELEASES_PER_PAGE = 30
+
+
 def tags() -> list:
-    """拉全部 release。
+    """拉全部 release（分页）。
 
     注意：失败时**不能**返回空列表 —— 否则计数会从 1 重来，拿已存在的 tag 去建 release，
     直接 422 already_exists（真实踩过）。
     """
-    st, data = gh("GET", "/repos/%s/%s/releases?per_page=100" % (owner(), REPO))
-    if st != 200:
-        raise SystemExit("拉取 release 列表失败（%s）：%s" % (st, data))
-    return data
+    out: list = []
+    page = 1
+    while True:
+        st, data = gh("GET", "/repos/%s/%s/releases?per_page=%d&page=%d"
+                       % (owner(), REPO, _RELEASES_PER_PAGE, page))
+        if st != 200:
+            raise SystemExit("拉取 release 列表失败（%s）：%s" % (st, data))
+        if not isinstance(data, list):
+            raise SystemExit("release 列表返回了非数组：%s" % (str(data)[:200],))
+        out.extend(data)
+        # 不靠 len(data) == per_page 判断结束，直接取到空页为止 ——
+        # 前者在「最后一页刚好满页」时会多发一次请求，还可能因排序抖动漏项。
+        if not data:
+            break
+        page += 1
+        if page > 20:                    # 防御：600 个 release 还不够用就是出错了
+            raise SystemExit("release 分页超过 20 页，疑似接口异常")
+    return out
 
 
 def parse(tag: str):

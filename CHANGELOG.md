@@ -2,6 +2,64 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.44] - 2026-12-07
+
+	ags() 改成分页拉取。这是把一个「网络抖动」问题挖到真正的根因之后的结果。
+
+### 表面现象：IncompleteRead
+
+`
+拉取 release 列表失败（0）：IncompleteRead(793314 bytes read, 716037 more expected)
+`
+
+第一反应是加 retry —— 原来就有 4 次重试，但没用。此时又发现一个次要缺陷：
+urllib.request.Request 建在重试循环**外**，重试复用的还是同一个对象，
+连接坏了就一路坏到底。改成每轮重建 Request 后依然是 6 次全败。
+
+### 真正的根因：单条 release 有 304 KB
+
+`
+one release object json size: 304606
+body length: 117133
+`
+
+ody 就是那一版的 release notes。我自己把 CHANGELOG 写得很细，
+于是每一条 release 都很大；per_page=100 等于一次要 30 MB 的响应。
+**这不是连接抖动，是响应本身太大。**
+
+改成 _RELEASES_PER_PAGE = 30（约 9 MB/页）后一次通过，36 条 release 全拉到。
+
+### 顺带修掉分页结束条件
+
+不靠 len(data) == per_page 判断是否有下一页 —— 那个写法在
+「最后一页刚好满页」时会多发一次请求，还可能因接口排序抖动漏项。
+现在直接取到空页为止，并加了 page > 20 的防御上限。
+
+## [0.11.0-dev.43] - 2026-12-07
+
+GC_OWNER 不再默认成 GitHub 的 login。
+
+
+elease.py dev 发 dev.42 时，GitHub 侧成功（201），GitCode 侧却报
+「远端仓库 jiang114514s/OmniEdge 不存在」，还引导去
+https://gitcode.com/jiang114514s 建仓库 —— 而仓库一直在 jiang114/OmniEdge。
+
+根因是这一行：
+
+`python
+os.environ.get("GC_OWNER", owner())
+`
+
+owner() 返回 **GitHub 的 login**（jiang114514s），而同一个人的
+GitCode 用户名是另一套（jiang114）。这个「贴心兜底」把「没配置」
+伪装成「配错了」，报错还指向一个不存在的地址。
+
+改成 gc_owner()：没配 GC_OWNER 就抛 SystemExit，并把两边的 login
+都打出来，直接说明它们不是一回事。
+
+配测试 	est_gitcode_owner_is_never_defaulted_from_github_login，
+负向对照：把调用点植回 os.environ.get("GC_OWNER", owner()) 后测试准确失败。
+
 ## [0.11.0-dev.42] - 2026-12-07
 
 按发布策略清掉了 4 个 CI 失败的开发版，正式版的前置条件第一次真正满足。
