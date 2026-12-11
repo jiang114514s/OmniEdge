@@ -221,8 +221,9 @@ OmniEdge 的 `desktop_train` 里把这三点逐个按住：
 OmniEdge/
 ├── README.md                  ← 你正在看的这份
 ├── ARCHITECTURE.md            ← 核心设计：为什么推理和训练能共用一张图
-├── converter/                 ← HF → .omniex(INT4) 转换与格式校验
-│   ├── convert.py
+├── converter/                 ← GGUF/HF → .omniex(INT4) 转换与格式校验
+│   ├── convert.py             ← 统一入口（自动识别 .gguf）
+│   ├── gguf_import.py         ← GGUF 一键导入（流式，支持 K 系列反量化）
 │   ├── OMNIEX_SPEC.md
 │   ├── verify_omniex.py
 │   └── requirements.txt
@@ -258,6 +259,45 @@ pip install -r desktop_train/requirements.txt
 
 ### 1. 转一个 INT4 的 Qwen2.5-0.5B 出来
 
+**最省事的一条路：手上已经有 `.gguf` 就直接转**，不需要 HF 目录、不需要 llama.cpp：
+
+```bash
+python converter/convert.py \
+  --model ./downloads/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+  --out ./models/qwen2.5-0.5b-int4.omniex
+```
+
+`convert.py` 识别到 `.gguf` 后缀会自动转给 `converter/gguf_import.py`。
+也可以直接调它：
+
+```bash
+python converter/gguf_import.py model.gguf -o model.omniex --dry-run   # 先看会转什么
+python converter/gguf_import.py model.gguf -o model.omniex --qtype q4_0
+```
+
+它自己从 GGUF 元数据里读架构 / 层数 / 头数 / 词表，支持这些 GGML 类型：
+
+| 处理方式 | 类型 |
+|---|---|
+| **原样搬运**（零精度损失） | `F32` `F16` `Q4_0` `Q8_0` |
+| **反量化后重编码** | `Q4_1` `Q5_0` `Q5_1` `Q8_1` `Q2_K` `Q3_K` `Q4_K` `Q5_K` `Q6_K` `BF16` |
+
+`.omniex` 只支持 `f32/f16/q4_0/q8_0`，所以 K 系列（社区最常见的
+`Q4_K_M` / `Q5_K_M` / `Q6_K`）必须先解回 f32 再重新量化 —— 有二次精度损失，
+导入结束时会把有多少张量走了这条路报出来。**想要零损失就用 `Q4_0`/`Q8_0`/`F16` 的 GGUF。**
+
+实测（本机 8 核 Xeon、24 层 / hidden=896 / vocab=32768 的同尺寸模型）：
+
+| 输入 | 张量处理 | 导入耗时 | decode |
+|---|---|---|---|
+| `Q8_0` GGUF（442 MB） | 219 个全部原样搬运 | **4 s** | 15.75 tok/s |
+| `Q4_K` GGUF（264 MB） | 168 个反量化重编码 | **21 s** | 16.63 tok/s |
+
+读取是**流式**的（按张量 `seek+read`，内存峰值 = 单个最大张量），
+所以 4 GB 的 7B GGUF 也不会把内存吃爆。
+
+**另一条路：从 HF 目录转**（需要本地有完整 HF 模型目录）：
+
 ```bash
 python converter/convert.py \
   --model Qwen/Qwen2.5-0.5B-Instruct \
@@ -275,31 +315,65 @@ FFN/attn 走 Q4_0，`embed`/`lm_head` 走 **Q8_0**，norm 走 fp32；290 张量�
 python converter/verify_omniex.py ./models/qwen2.5-0.5b-int4.omniex
 ```
 
-### 2. Android 上跑起来
+### 2. Android 上跑起来（手机自己转模型，不需要电脑）
+
+**这一节是给"急着用"的场景写的**：给一台手机一个 `.gguf`，它自己转成 `.omniex` 并加载。
 
 ```bash
-cd android_app
-# 仓库里**没有** gradle wrapper（不塞二进制），第一次先本地生成：
-gradle wrapper --gradle-version 8.7
-./gradlew :app:assembleDebug
-# 把 models/qwen2.5-0.5b-int4.omniex push 到 /sdcard/Android/data/com.omniedge.demo/files/
-adb push ../models/qwen2.5-0.5b-int4.omniex /sdcard/Android/data/com.omniedge.demo/files/
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+# 构建（先 source 环境，或直接跑封装好的脚本）
+. C:\android_sdk\env.ps1
+gradle -p android_app :app:assembleDebug
+# -> android_app/app/build/outputs/apk/debug/app-debug.apk   (约 3.65 MB)
+
+adb install -r android_app/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-打开 App → 输入 prompt → 点 **RUN**。日志里会打出：
+然后在手机上：
+
+1. 点 **① 选模型 (.gguf)** → 系统文件选择器里挑一个 `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`
+   （用 SAF，不需要存储权限）
+2. 点 **② 转换并加载** → 界面实时显示 `转换中 37/219 blk.5.ffn_down.weight`
+3. 转完自动加载，直接输入 prompt 点 **RUN**
+
+模型也可以预先推进去，App 启动时会自动发现：
+
+```bash
+adb push Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+  /sdcard/Android/data/com.omniedge.demo/files/models/
+```
+
+想真正做到"打包进去就开箱可用"，把 GGUF 放进 `android_app/app/src/main/assets/models/`
+再构建 —— 首次启动会自动导入→转换→加载，一个按钮都不用点。
+
+转换在手机上是纯 C++（`core_engine/src/omni_convert.cpp`），**与桌面端
+`tools/omni_convert.cpp` 是同一份代码**：
+
+| GGUF 里的权重类型 | 转换动作 | 精度 |
+|---|---|---|
+| `Q4_0` / `Q8_0` / `F16` / `F32` | 字节原样搬运 | **零损失** |
+| `Q4_K` / `Q5_K` / `Q6_K` / `Q2_K` / `Q3_K` / `Q8_K` / `Q4_1` / `Q5_0` / `Q5_1` / `Q8_1` / `BF16` | 反量化→重编码 | 二次量化，相对 RMS ≈ 0.12 |
+
+实测（本机 8 vCPU，Q4_K，251.6 MB GGUF → 219 张量）：
 
 ```
-I/Omni: loaded: threads=4 big_cores=5 mmap=334 MB rss=345612 KB cpus=[7,4,5,6]
-I/Omni: prefill 38 tok in 412 ms
-I/Omni: decode 12.1 tok/s
+C++  tools/omni_convert.exe   7.3 s
+Py   converter/gguf_import.py 21 s      (同任务)
+精度：两版产物相对 RMS 误差 0.120083 vs 0.120082 —— 等价
+```
+
+打开 App 后日志里会打出：
+
+```
+I/Omni: loaded: threads=4 big_cores=5 mmap=264 MB rss=345612 KB cpus=[7,4,5,6]
+I/Omni: convert ... : {"ok":true,"tensors":219,"passthrough":51,"requantized":168,...}
 ```
 
 > 上面是**示例格式**（数值取自真机报告的量级），实际每台机器不同。
 > 字段含义：`big_cores` = 聚类出的大核个数，`rss` = 加载后进程 VmRSS（应≈文件大小，
 > 接近 2× 说明权重被 copy 了），`cpus` = 每个 worker 用 `sched_getcpu()` 采样到的**实际**落核。
 
-> 真机部署的完整步骤（含排查表）见 [`docs/android.md`](docs/android.md)。
+> 完整步骤、排查表、以及**"哪些验证过、哪些没设备所以没验证"**见 [`docs/android.md`](docs/android.md)。
+> APK 已经构建并校验（ABI / 签名 / 11 个 JNI 符号），但**真机运行未验证** —— 这台构建机上没有安卓设备。
 
 ### 2.5 桌面端先验一遍（不需要 Android）
 

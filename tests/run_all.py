@@ -2777,6 +2777,173 @@ def test_verify_objective_asserts_official_release_positively():
     assert "import shutil" in src, "缺少 import shutil"
 
 
+# ---------------------------------------------------------------------------
+# 22. GGUF 导入：解码正确性 + 名字映射 + 一键入口
+# ---------------------------------------------------------------------------
+@case
+def test_gguf_dequant_matches_encoder():
+    """GGUF 反量化必须与独立编码器往返一致。
+
+    这是本项目最重要的一条测试之一：反量化写错**不会报错**。
+    Q4_0 的 nibble 布局取成奇偶交错（而不是前半/后半）时，
+    模型照样加载、照样出 token，只是权重整个错位 ——
+    真实踩过：相对误差 1.19（= 量化满量程），而 `omni_cli info` 一声不吭。
+
+    编码器在 tools/make_test_gguf.py，解码器在 converter/gguf_import.py，
+    两份独立实现，往返比对才能发现单边错误。
+    """
+    import gguf_import as G
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import make_test_gguf as M
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    _ = M  # 只用来确认它可导入；下面用的是逐项引用
+
+    rng = np.random.default_rng(1234)
+
+    # Q4_0：容差 = 量化步长的上界。Q4_0 用 d = amax/8 且 q ∈ [0,15]，
+    # 最坏误差是整个步长（负端裁切），所以 0.125 是理论上界。
+    x = rng.standard_normal(256).astype(np.float32)
+    back = G.deq_q4_0(M.q4_0_encode(x))
+    err = float(np.abs(back - x).max() / np.abs(x).max())
+    assert err <= 0.125, "Q4_0 往返误差 %.4f 超过理论上界 0.125" % err
+
+    # Q8_0：8bit，误差应小一个数量级
+    back = G.deq_q8_0(M.q8_0_encode(x))
+    err = float(np.abs(back - x).max() / np.abs(x).max())
+    assert err <= 0.02, "Q8_0 往返误差 %.4f 超过 0.02" % err
+
+    # Q4_K：6bit scale + 4bit 值。这里验的是**位布局**（scale 与元素的对应关系），
+    # 不是量化质量 —— 布局错了误差会是 3.4 量级（实测过）。
+    xk = (rng.standard_normal(512).astype(np.float32))
+    xk = (xk / np.abs(xk).max() * 3).astype(np.float32)
+    back = G.deq_q4_k(M.q4_k_encode(xk))
+    err = float(np.abs(back - xk).max() / np.abs(xk).max())
+    assert err <= 0.60, "Q4_K 往返误差 %.4f 超过 0.60（位布局可能错了）" % err
+
+    # F16 / BF16
+    xf = rng.standard_normal(64).astype(np.float32)
+    assert np.abs(G.deq_f16(xf.astype(np.float16).tobytes()) - xf).max() < 0.01
+    assert np.abs(G.deq_bf16(M.bf16_encode(xf)) - xf).max() < 0.05
+
+    # 所有 K 系列都必须能解且不产出 inf/NaN
+    for name, fn, blk, bsz in (("Q2_K", G.deq_q2_k, 256, 84),
+                               ("Q3_K", G.deq_q3_k, 256, 110),
+                               ("Q5_K", G.deq_q5_k, 256, 176),
+                               ("Q6_K", G.deq_q6_k, 256, 210),
+                               ("Q4_1", G.deq_q4_1, 32, 20),
+                               ("Q5_0", G.deq_q5_0, 32, 22),
+                               ("Q5_1", G.deq_q5_1, 32, 24),
+                               ("Q8_1", G.deq_q8_1, 32, 36)):
+        raw = bytes(rng.integers(0, 256, size=bsz * 2, dtype=np.uint8).tobytes())
+        out = fn(raw)
+        assert out.size == blk * 2, "%s 解出 %d 元素，应为 %d" % (name, out.size, blk * 2)
+        assert np.isfinite(out).all(), "%s 解出了 inf/NaN" % name
+
+
+@case
+def test_gguf_tensor_names_map_to_engine_names():
+    """GGUF 的张量名必须翻译成引擎认的名字。
+
+    真实踩过：GGUF 里 embedding 叫 `token_embd.weight`，而引擎
+    （core_engine/src/omni_graph.cpp:92）找的是 `tok_embeddings.weight`。
+    不做映射的话，转完 219 个张量才发现 load() 报「缺少张量」。
+    """
+    import gguf_import as G
+
+    assert G.omniex_name("token_embd.weight") == "tok_embeddings.weight"
+    assert G.omniex_name("output.weight") == "output.weight"
+    assert G.omniex_name("output_norm.weight") == "output_norm.weight"
+    # llama.cpp 的 attn_output 在引擎里叫 attn_o
+    assert G.omniex_name("blk.7.attn_output.weight") == "blk.7.attn_o.weight"
+    # 其余层内张量名字一致
+    assert G.omniex_name("blk.3.ffn_gate.weight") == "blk.3.ffn_gate.weight"
+    assert G.omniex_name("blk.11.attn_q.weight") == "blk.11.attn_q.weight"
+
+    # expected_names 必须覆盖引擎会找的每一项
+    cfg = C.ModelConfig(hidden=64, n_layer=2, n_head=4, n_kv_head=2, head_dim=16,
+                        vocab_size=128, rope_theta=1e6, arch="qwen2",
+                        tie_word_embeddings=False)
+    need = G.expected_names(cfg)
+    assert "tok_embeddings.weight" in need
+    assert "output_norm.weight" in need
+    assert "blk.1.ffn_down.weight" in need
+    assert len(need) == 2 + 9 * 2, "2 个全局 + 9 个层内 x 2 层 = 20，实际 %d" % len(need)
+
+
+@case
+def test_convert_py_accepts_gguf_directly():
+    """`convert.py --model x.gguf` 必须走 GGUF 分支，不该被当成 HF 目录。
+
+    用户手上多半已经是 .gguf —— 逼他们先转回 HF 目录是多余的负担。
+    """
+    root = Path(__file__).resolve().parent.parent
+    src = (root / "converter" / "convert.py").read_text(encoding="utf-8")
+    assert '.suffix.lower() == ".gguf"' in src, \
+        "convert.py 里没有识别 .gguf 的分支"
+    assert "import gguf_import as _gg" in src, "没有把工作转给 gguf_import"
+    # 转发时必须把 out 与 qtype 一起传过去，否则会写错文件
+    i = src.find('.suffix.lower() == ".gguf"')
+    tail = src[i:i + 500]
+    assert "args.out" in tail, "转发时没传 --out"
+    assert "args.qtype" in tail, "转发时没传 --qtype"
+
+
+@case
+def test_gguf_import_is_streaming_not_whole_file():
+    """GGUF 读取必须是流式的，不能 f.read() 整个文件。
+
+    为什么值得一条测试：`blob = f.read()` 在测试用的小文件上完全正常，
+    只有在真实模型（4 GB）上才会 MemoryError —— 而那是最贵的失败
+    （等了半小时才崩）。所以这里直接查源码，确认三件事：
+      1. 用 seek 定位
+      2. 有 read_tensor 这种按张量读的入口
+      3. 没有 f.read() 不带参数的整读
+    """
+    root = Path(__file__).resolve().parent.parent
+    src = (root / "converter" / "gguf_import.py").read_text(encoding="utf-8")
+
+    assert "self.f.seek(" in src, "没有 seek，说明不是流式读取"
+    assert "def read_tensor" in src, "缺 read_tensor 按张量读入口"
+
+    # 明确禁止整读：`f.read()` 不带参数。必须**剥掉注释与字符串**再查 ——
+    # 这个文件的文档字符串里就写着"旧的 import_gguf 用 blob = f.read()"
+    # 来对比说明，直接查全文会把自己的说明文字判成违规（踩过两次：
+    # 先是没跳 `#` 注释，后来漏了 `"""` 文档字符串）。
+    import io as _io
+    import tokenize as _tok
+
+    code_parts = []
+    try:
+        with _io.StringIO(src) as fh:
+            for tk in _tok.generate_tokens(fh.readline):
+                if tk.type in (_tok.COMMENT, _tok.STRING, _tok.NL, _tok.NEWLINE):
+                    continue
+                code_parts.append(tk.string)
+        code = " ".join(code_parts)
+    except _tok.TokenError:
+        # 源码语法本身有问题时 tokenize 会崩 —— 这时退回正则：
+        # 先删掉三引号块与 # 注释，剩下的就是裸代码。
+        import re as _re
+        code = _re.sub(r'"""[\s\S]*?"""', " ", src)
+        code = _re.sub(r"'''[\s\S]*?'''", " ", code)
+        code = _re.sub(r"#[^\n]*", " ", code)
+    assert "blob" not in code, \
+        "gguf_import 的代码里出现了 blob（整读痕迹），会把整个文件读进内存"
+    assert ".read" not in code or "self._read" in code, \
+        "gguf_import 里出现了未受控的 .read 调用"
+
+    # 旧的 convert.import_gguf 有整读；确认它仍然存在（标记它，
+    # 防止有人误以为新路径复用了它）
+    old = (root / "converter" / "convert.py").read_text(encoding="utf-8")
+    i = old.find("def import_gguf")
+    j = old.find("\ndef ", i + 10)
+    legacy = old[i:j]
+    assert "blob = f.read()" in legacy, \
+        "旧 import_gguf 的整读不见了？这条断言是用来标记它的存在"
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

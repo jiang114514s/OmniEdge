@@ -2,6 +2,274 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.48] - 2026-12-12
+
+### Added — 手机端 APK：把模型放进去，它自己转、自己加载
+
+这一版解决的是"机房急用"：给一台 Android 手机一个 `.gguf`，
+**不需要电脑、不需要 Python、不需要 adb**，App 内部转成 `.omniex` 并加载对话。
+
+链路：
+
+```
+.gguf ──▶ core_engine/src/omni_convert.cpp（纯 C++17）──▶ .omniex ──▶ mmap 加载 ──▶ 对话
+```
+
+关键点：**转换器是同一份 C++ 代码**，桌面端（`tools/omni_convert.cpp`）与手机端
+（JNI）共用。因此不存在"PC 上转得动、手机上转不动"的跨环境分歧。
+
+**改了什么**：
+
+1. `android_app/.../OmniConvert.kt`（新）+ `omni_jni.cpp` 新增
+   `nativeProbe` / `nativeConvert`。转换是阻塞调用，进度通过
+   `Progress.onProgress(done, total, stage)` 逐张量回传。
+2. **`android_app/.../CMakeLists.txt` 补上 `omni_convert.cpp`**。
+   这份清单一直是手工枚举源文件的，加转换器时漏了它 ——
+   漏了不会编译失败，只会在运行时 `UnsatisfiedLinkError`。
+3. `MainActivity` 重做：SAF 选文件 → 导入 → 转换（实时进度）→ 自动加载。
+   另支持 `assets/models/*.gguf`：打包进 APK 的模型首次启动自动转换，一个按钮都不用点。
+4. `gradle.properties`：`-Xmx4g` → `-Xmx1536m` 且 `workers.max=2`。
+   这台构建机 16 GB 但常年只剩 2~3 GB，原来的配置会把机器拖进 swap。
+5. `app/build.gradle.kts` 的 `abiFilters` 接线。
+   以前写死了 `arm64-v8a,armeabi-v7a`，`gradle.properties` 里的
+   `omni.abiFilters` **根本没被读过** —— 改属性不生效。
+6. `proguard-rules.pro` 补齐 keep 规则。JNI 按符号名找函数，符号名由
+   「包名+类名+方法名」拼出来；R8 一改类名就是 `UnsatisfiedLinkError`，
+   而且**只在 release 包复现**。
+7. release 用 debug 证书签名，`adb install` 即可，不必先配 keystore。
+
+### Fixed — 从 GGUF 转出来的模型"能加载、但输出是乱码"
+
+这是这一版最要紧的修复，也是"加载成功"和"真的能用"之间的差别。
+
+**根因**：手机端 `Tokenizer.fromMeta` 读的是 META 里的
+`tokenizer.json.model.vocab` / `.merges` / `added_tokens`
+（即 HF `tokenizer.json` 的形状）。而两条 GGUF 导入路径都没写这个形状：
+
+| 路径 | 之前写进 META 的内容 | App 的结果 |
+|---|---|---|
+| C++ `omni_convert.cpp` | `"tokenizer":{"vocab":151936}` —— 只有一个数字 | 解析不到 → 退化为逐字节分词器 |
+| Python `gguf_import.py` | `"tokenizer":{"tokens":[...]}` —— 扁平数组，键名不对 | 同上 |
+| HF 目录路径 `convert.py` | 内嵌完整 `tokenizer.json` | 正常 |
+
+退化成逐字节分词器后，编码出来的 token id 与模型的词表毫无关系，
+于是**模型能加载、能跑、能吐 token，但每个 token 都是随机的**。
+这类问题不会抛异常、不会崩溃，只会让整条链路看起来是通的 —— 所以更危险。
+
+**修法**（两条路径都改成同一个形状）：
+
+```json
+"tokenizer": {
+  "vocab": 151936, "model_type": "gpt2",
+  "json": {
+    "model": { "type": "BPE", "vocab": {"<tok>": 0, ...}, "merges": ["a b", ...] },
+    "added_tokens": [ {"content": "<|im_start|>", "id": 151644}, ... ]
+  }
+}
+```
+
+`added_tokens` 优先取 GGUF 的 `tokenizer.ggml.token_type`（2=control、3=user_defined），
+缺这个数组时退而用 `bos/eos/padding_token_id`。同时把 `bos/eos/pad` 平铺进
+`special_tokens`，因为 JNI 的 `parse_eos_from_meta` 靠找 `eos_token_id` 决定何时停止生成。
+
+**顺带修的第二个 bug**：`json_escape()` 只做转义、不加引号（老的调用点都自己拼 `"..."`）。
+拼 vocab 的键时如果按习惯直接用它，产出就是 `{tok0:0,tok1:1}` ——
+**整个 META 变成非法 JSON**。我在实现时正好踩了一次，实测报错：
+
+```
+json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes:
+line 1 column 312 (char 311)
+```
+
+因此新增 `json_str()`（转义 + 加引号），vocab 的键、merges 的元素、
+added_tokens 的 content 全部改走它。
+
+**第三个坑**：GGUF 词表里有 byte-fallback token（例如单个 `0x80` 字节），
+它们不是合法 UTF-8。原样抄进 META 会让 Android 的 `org.json` 在解析**整个 META** 时抛异常，
+于是又退化回逐字节模式 —— 症状和第一个 bug 一模一样。现在 `json_escape` 做
+UTF-8 逐字节校验，非法字节替换成 U+FFFD。
+
+**验证**（`tools/make_test_gguf.py` 造的带词表小模型，vocab=2048）：
+
+```
+两版产物 meta 都是合法 JSON，tokenizer 键一致：['json','model_type','vocab']
+json.model.vocab: 2048 条   merges: 0   added_tokens: 0
+engine: omni_cli info -> vocab=2048   ← 引擎按词表读尺寸，说明确实是从 tokens 推出来的
+verify_omniex.py -> [OK] 文件结构合法   ← 它检查的正是 tokenizer.json 字段，之前这条过不了
+```
+
+> 注意：仓库里的合成测试模型（`real05*.gguf` 等）因为 vocab=32768 太大，
+> `make_test_gguf.py` 不写词表 kv，所以它们转出来的 `.omniex` 里没有分词器 ——
+> 这点在 `docs/android.md` 里写明了。真实 Qwen2.5 GGUF 带完整词表，不受影响。
+
+### Added — `tools/audit_requant_accuracy.py`（两版转换器的交叉验证）
+
+往返测试（encoder→decoder）只能证明编解码器**自洽**：两边用同一个错误的
+block 布局，误差照样很小、测试照样通过。所以判据必须来自外部真值：
+
+用**同一份权重**导出的 Q8_0 `.omniex` 当尺子（Q8_0 噪声 ~1/254，远小于 Q4_0 的 1/8），
+量两版转换产物反量化后与它的相对 RMS 误差。实测（Q4_K，219 张量，251.6 MB）：
+
+| 产物 | 平均相对 RMS | 中位数 | 最差 |
+|---|---|---|---|
+| `real05_k.omniex`（Python 版） | 0.120082 | 0.121512 | 0.122576 |
+| `cpp05_k.omniex`（C++ 版） | 0.120083 | 0.121512 | 0.122577 |
+
+两版差 1e-6 ⇒ C++ 移植与 Python 参考实现等价。0.12 是 Q4_0 本身的量化噪声，
+不是缺陷（布局写错时这个值会到 **1.0 以上**，历史上 Q4_0 nibble 顺序写错实测 1.190、
+Q4_K 写错实测 3.380）。
+
+**逐字节比对**：51/219 张量完全一致 —— 恰好是 51 个"原样搬运"张量
+（`Q8_0`×2 + `F32`×49）。168 个重编码张量有 ≤1 个量化步的差异，
+根因是 C++ 用 `x * (1/d)`、Python 用 `x / d`（llama.cpp 用的是前者），
+只在最后一位不同。两者精度等价，因此保留现状并记录为已知事实，
+没有为了"看起来一样"去改动任何一侧的参考实现。
+
+**速度**（同一台 8 vCPU 机器，同一份 GGUF）：
+
+| 实现 | 耗时 |
+|---|---|
+| `tools/omni_convert.exe`（C++） | **7.3 s** |
+| `converter/gguf_import.py`（Python） | 21 s |
+
+### Verified — APK 逐项校验（`C:\omni_build\build_apk.ps1`）
+
+工具链此前在这台机器上**完全不存在**（无 JDK/Gradle/SDK/NDK/CMake），
+由 `C:\omni_build\android_setup.ps1` 一次性装好：
+JDK 17.0.21.1 / cmdline-tools / platform-tools / platforms;android-34 /
+build-tools 34.0.0 / NDK 26.1.10909125 / CMake 3.22.1 / Gradle 8.7。
+
+构建脚本不只判断"gradle 成功"（那只说明 zip 存在），还逐项校验：
+
+```
+APK: app-debug.apk  3.65 MB
+native-code: 'arm64-v8a'
+lib/arm64-v8a/libomni_jni.so  262 KB
+dex: classes.dex, classes2.dex, classes3.dex
+ELF Class: ELF64   Type: DYN   Machine: AArch64
+OK  Java_com_omniedge_demo_OmniConvert_nativeConvert
+OK  Java_com_omniedge_demo_OmniConvert_nativeProbe
+OK  Java_com_omniedge_demo_OmniEngine_nativeLoad / nativeGenerate / nativeBenchmark
+OK  Java_com_omniedge_demo_OmniEngine_nativeReset / nativeStats / nativeInfo / nativeMeta
+OK  Java_com_omniedge_demo_OmniEngine_nativeFree / nativeTopology
+RESULT: ALL CHECKS PASSED
+```
+
+### Not verified（没有设备，不能算已实现）
+
+- **手机上真的跑起来**：未验证。这台构建机没有 Android 设备，也没有可用模拟器（无 HAXM/KVM）。
+- 手机上的转换耗时、内存峰值：未验证。
+- 大核绑定在真机是否落对（`sched_getcpu` 采样值）：未验证，需真机 `adb logcat -s Omni:V` 回填。
+
+APK 的**结构、ABI、签名、JNI 符号**与**转换器逻辑**都已实测；
+**运行时行为**没有设备可测。这两件事不能混为一谈。
+
+## [0.11.0-dev.47] - 2026-12-08
+
+### Added — GGUF 一键导入（`converter/gguf_import.py`）
+
+以前只能从 HuggingFace 目录转，而社区分发的主流格式是 `.gguf`。
+现在：
+
+```bash
+python converter/convert.py --model foo.gguf --out foo.omniex
+# 或直接
+python converter/gguf_import.py foo.gguf -o foo.omniex
+```
+
+`convert.py` 识别 `.gguf` 后缀后自动转给导入器，不需要 HF 目录，
+也不需要 llama.cpp（有内置的纯 numpy GGUF 解析器）。
+
+**四个关键设计**：
+
+1. **流式读取**。旧的 `convert.import_gguf` 用 `blob = f.read()` 整读文件，
+   7B 的 Q4_K_M（4 GB）在 16 GB 机器上直接 `MemoryError`。
+   新导入器按张量 `seek+read`，内存峰值 = 单个最大张量。
+2. **支持 K 系列**。旧的只认 F32/F16/Q4_0/Q8_0，社区最常见的
+   Q4_K_M / Q5_K_M / Q6_K 会被整片跳过、转出残缺模型。
+   现在反量化回 f32 再重编码为 Q4_0/Q8_0，并在结束时报告有多少张量走了这条路。
+3. **自动识别结构**。从 GGUF 的 `general.architecture` 与
+   `<arch>.embedding_length / block_count / attention.head_count*` 读，
+   用户不用手填 hidden/layers/heads。
+4. **导入后自检**。转换完成后立刻比对引擎会找的张量名，
+   缺任何一个就报错退出（返回码 4），不等到 `omni_cli load()` 才发现。
+
+### Added — 张量名映射（真实缺陷）
+
+引擎（`core_engine/src/omni_graph.cpp:92`）按 `tok_embeddings.weight` 找 embedding，
+而 GGUF 里叫 `token_embd.weight`；`attn_output` 在引擎里叫 `attn_o`。
+不做映射的话，219 个张量转完才在 `load()` 报「缺少张量: tok_embeddings.weight」。
+新增 `omniex_name()` 与 `expected_names()`。
+
+### Added — GGML 反量化（11 种类型）
+
+`Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q8_1 Q2_K Q3_K Q4_K Q5_K Q6_K` + `F16 BF16 F32`。
+
+`tools/verify_gguf_dequant.py` 用**独立编码器**（`tools/make_test_gguf.py`）
+做往返测试，实测抓出 6 处真实位布局错误：
+
+| 类型 | 修复前相对误差 | 修复后 | 根因 |
+|---|---|---|---|
+| Q4_0 | **1.190** | 0.070 | nibble 按奇偶交错解，实际是前半/后半 |
+| Q4_K | **3.380** | 0.056 | 4bit 高低半相差 16 元素（实际 32），scale 整体错位 |
+| Q8_1 | 0.315 | 0.00006 | 测试自身多乘了一次 d |
+| Q5_K | 崩溃 | ok | `qh` 8 字节对应的 32 元素未按位展开 |
+| Q2_K | 崩溃 | ok | 每字节 4 个 2bit 未展开 |
+| Q3_K | 崩溃 | ok | hmask 索引算错 |
+
+这类错误**不报错**：模型照样加载、照样出 token，只是权重整体错位。
+所以这条验证是必需的，不是可选的。
+
+### Added — 反量化对损坏文件免疫
+
+`_finite()` 把非有限值清零。GGML 的 `d/dmin/m` 是 fp16，损坏或截断的文件
+可能给出 inf/NaN，而 `inf * 0 = NaN` 会顺着整条前向传播成乱码 ——
+比直接报错难查得多。现在 11 个解码器对任意随机字节都只产出有限值。
+
+### Added — `tools/stress_test.py`
+
+四组压测：上下文长度扫描（prefill 线性度）、并发争用（N 进程）、
+长时稳定性（漂移）、边界与异常。首次在**真实规模**模型上取得可引用数字
+（24 层 / hidden=896 / vocab=32768）：
+
+- prefill 每 token 62–79 ms，512 token 线性/次线性（token×512 → 时间×320）
+- 并发：N=1 → 7.1 tok/s，N=2 → 13.0（1.83×），N=4 → 20.6（2.90×）
+- 8 轮长跑漂移 **+0.49%**（在 ±7% 噪声内，无泄漏迹象）
+- 边界用例 6 个：空串 rc=1、单字符 rc=0、`max_tokens=0` rc=0、
+  缺模型 rc=1 —— 全部干净退出，0 崩溃
+
+### Added — `tools/make_pressure_model.py`
+
+本地合成真实尺寸的 Qwen2 随机权重模型，用于压测。
+**随机权重不影响性能测量**（GEMM 耗时不取决于权重是否训练过），
+但脚本在输出里明确标注「禁止用于精度/困惑度结论」。
+存在的原因：这台机器连不上 HuggingFace，`models/` 只有 0.1 MB 的 tiny 模型，
+拿它测出来的 2000 tok/s 不代表任何真实场景。
+
+### Measured
+
+GGUF 导入两条路径，同尺寸模型（24 层 / hidden=896 / vocab=32768），8 核：
+
+| 输入 | 张量处理 | 导入耗时 | decode | TTFT |
+|---|---|---|---|---|
+| `Q8_0` GGUF（442.8 MB） | 219 个全部原样搬运 | **4 s** | 15.75 tok/s | 632–665 ms |
+| `Q4_K` GGUF（263.9 MB） | 168 个反量化重编码 | **21 s** | 16.63 tok/s | 621 ms |
+
+`Q8_0` 首次测量出现过 4079 ms 的 TTFT，复测 3 次均为 632–665 ms ——
+判定为首次读盘的冷启动离群值，不是退化。
+
+### Tests
+
+新增 4 条：`test_gguf_dequant_matches_encoder`、
+`test_gguf_tensor_names_map_to_engine_names`、
+`test_convert_py_accepts_gguf_directly`、
+`test_gguf_import_is_streaming_not_whole_file`。
+
+套件从 48 → **52，52/52 通过**。最后一条做了负向对照：
+在 `_parse()` 里植入 `blob = self.f.read()` 后测试失败，还原后通过。
+第一版用 `startswith("#")` 过滤注释，被自己的文档字符串判成违规；
+改用 `tokenize` 剥掉注释与字符串（并对语法错误的文件退回正则兜底）。
+
 ## [0.11.0-dev.44] - 2026-12-07
 
 	ags() 改成分页拉取。这是把一个「网络抖动」问题挖到真正的根因之后的结果。

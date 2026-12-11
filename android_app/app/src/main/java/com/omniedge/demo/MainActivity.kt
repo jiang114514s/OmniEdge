@@ -1,7 +1,11 @@
 package com.omniedge.demo
 
+import android.app.Activity
+import android.content.Intent
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.text.method.ScrollingMovementMethod
 import android.util.Log
 import android.view.Gravity
@@ -12,27 +16,38 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import java.io.File
 import kotlin.concurrent.thread
 
 /**
- * 极简 Demo：一个输入框 + 一个按钮 + 一块输出。
+ * OmniEdge 手机端主界面。
  *
- * 没有 Compose / 没有 XML 布局 —— 故意的：
- *   1. 让"推理引擎"成为仓库里唯一需要读的东西；
- *   2. 少一个渲染线程抢 CPU，benchmark 更干净（我们只有 4 个大核）。
+ * 用户视角只做三件事：
+ *   1. 点「选模型」挑一个手机能跑的模型（.gguf，比如 Qwen2.5-0.5B-Instruct-Q4_K_M）
+ *   2. 点「转换」——App 自己把它转成 .omniex（不需要电脑、不需要 Python）
+ *   3. 转完自动加载，直接对话
  *
- * 运行前把模型推到：
- *   adb push qwen2.5-0.5b-int4.omniex /sdcard/Android/data/com.omniedge.demo/files/
+ * 界面全部代码构建（无 XML 布局），理由与之前一致：少一棵 View 树、
+ * 少一个渲染线程抢大核，测引擎时更干净。
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var input: EditText
+    private lateinit var pickBtn: Button
+    private lateinit var convertBtn: Button
     private lateinit var runBtn: Button
     private lateinit var benchBtn: Button
+    private lateinit var input: EditText
     private lateinit var output: TextView
     private lateinit var status: TextView
 
     private var engine: OmniEngine? = null
+    private var pendingGguf: File? = null      // 已选好、还没转的 GGUF
+    private var preferQ8 = false               // K 系列重编码成 Q8_0？
+
+    companion object {
+        private const val REQ_PICK_GGUF = 1001
+        private const val TAG = "Omni"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,11 +59,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         status = TextView(this).apply {
-            text = "初始化中…"
+            text = "准备就绪"
             textSize = 12f
             typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
         }
-        root.addView(status, lp(height = ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(status, lp())
+
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        pickBtn = Button(this).apply { text = "① 选模型 (.gguf)" }
+        convertBtn = Button(this).apply { text = "② 转换并加载" }
+        row1.addView(pickBtn, lp(weight = 1f))
+        row1.addView(convertBtn, lp(weight = 1f))
+        root.addView(row1, lp())
 
         input = EditText(this).apply {
             hint = "输入 prompt，例如：用一句话解释什么是 mmap"
@@ -56,14 +79,14 @@ class MainActivity : AppCompatActivity() {
             setSingleLine(false)
             minLines = 2
         }
-        root.addView(input, lp(height = ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(input, lp())
 
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         runBtn = Button(this).apply { text = "RUN" }
         benchBtn = Button(this).apply { text = "BENCH" }
-        row.addView(runBtn, lp(width = 0, weight = 1f))
-        row.addView(benchBtn, lp(width = 0, weight = 1f))
-        root.addView(row, lp(height = ViewGroup.LayoutParams.WRAP_CONTENT))
+        row2.addView(runBtn, lp(weight = 1f))
+        row2.addView(benchBtn, lp(weight = 1f))
+        root.addView(row2, lp())
 
         output = TextView(this).apply {
             textSize = 15f
@@ -71,38 +94,241 @@ class MainActivity : AppCompatActivity() {
             movementMethod = ScrollingMovementMethod()
             setTextIsSelectable(true)
         }
-        val scroll = ScrollView(this).apply { addView(output) }
-        root.addView(scroll, lp(width = ViewGroup.LayoutParams.MATCH_PARENT, weight = 1f))
+        root.addView(ScrollView(this).apply { addView(output) },
+            lp(width = ViewGroup.LayoutParams.MATCH_PARENT, weight = 1f))
 
         setContentView(root)
 
-        thread(name = "omni-init") {
+        pickBtn.setOnClickListener { pickGguf() }
+        convertBtn.setOnClickListener { convertAndLoad() }
+        runBtn.setOnClickListener { runGeneration() }
+        benchBtn.setOnClickListener { runBenchmark() }
+
+        bootstrap()
+    }
+
+    // ------------------------------------------------------------------
+    // 启动：优先加载已经转好的模型；没有就提示用户选一个
+    // ------------------------------------------------------------------
+    private fun bootstrap() {
+        val converted = OmniConvert.listConverted(this)
+        if (converted.isNotEmpty()) {
+            status.text = "发现已转换模型 ${converted.size} 个，正在加载最新一个…\n" +
+                converted.first().name
+            loadModel(converted.first())
+            return
+        }
+        val ggufs = OmniConvert.listGguf(this)
+        if (ggufs.isNotEmpty()) {
+            pendingGguf = ggufs.first()
+            status.text = "发现 GGUF：${ggufs.first().name}\n点「② 转换并加载」开始转换"
+            return
+        }
+        // 打包进 APK 的内置模型：assets/models/*.gguf
+        // 这样"把模型放进 App，打开就能用"是真的能一键走通，不需要 adb、
+        // 不需要文件管理器、也不需要电脑。
+        val bundled = bundledGgufs()
+        if (bundled.isNotEmpty()) {
+            status.text = "首次启动：正在导入内置模型 ${bundled.first()}…"
+            thread(name = "omni-bundled") {
+                try {
+                    val f = importBundled(bundled.first())
+                    pendingGguf = f
+                    runOnUiThread {
+                        status.text = "内置模型已就位：${f.name}\n开始转换…"
+                        convertAndLoad()
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "bundled import failed", t)
+                    runOnUiThread {
+                        status.text = "内置模型导入失败：" + (t.message ?: t.toString())
+                    }
+                }
+            }
+            return
+        }
+        status.text = "还没有模型。点「① 选模型」挑一个 .gguf 文件。\n" +
+            "推荐 Qwen2.5-0.5B-Instruct 的 Q4_K_M / Q8_0（手机能跑的 0.5B 级别）\n" +
+            "也可以把 GGUF 直接放到：\n" + OmniConvert.modelsDir(this)
+    }
+
+    /** APK 里 assets/models/ 下的 .gguf 列表。 */
+    private fun bundledGgufs(): List<String> = try {
+        assets.list("models")?.filter { it.endsWith(".gguf", ignoreCase = true) }
+            ?.sorted() ?: emptyList()
+    } catch (t: Throwable) {
+        emptyList()
+    }
+
+    /** 把内置模型拷到私有目录（已经拷过就复用，避免每次启动重写几百 MB）。 */
+    private fun importBundled(name: String): File {
+        val dst = File(OmniConvert.modelsDir(this), name)
+        if (dst.exists() && dst.length() > 0) return dst
+        assets.open("models/$name").use { ins ->
+            dst.outputStream().use { outs -> ins.copyTo(outs, 1 shl 20) }
+        }
+        return dst
+    }
+
+    // ------------------------------------------------------------------
+    // ① 选模型：系统文件选择器（SAF）
+    //
+    // 用 SAF 而不是申请 READ_EXTERNAL_STORAGE：Android 10 起分区存储，
+    // 申请全盘读权限既难看又会被商店拦；SAF 让用户自己指一个文件，
+    // 我们只拿到那一个 Uri 的读权限，用完就复制进私有目录。
+    // ------------------------------------------------------------------
+    private fun pickGguf() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // 有些机型对 application/octet-stream 过滤太严，同时给 */*
+            type = "*/*"
+        }
+        startActivityForResult(intent, REQ_PICK_GGUF)
+    }
+
+    @Deprecated("用 startActivityForResult 是为了不额外引 activity-ktx 依赖")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK_GGUF || resultCode != Activity.RESULT_OK) return
+        val uri: Uri = data?.data ?: return
+        status.text = "正在导入…"
+        thread(name = "omni-import") {
             try {
-                val path = OmniEngine.defaultModelPath(this)
-                val eng = OmniEngine(path)
+                val file = copyToModels(uri)
+                pendingGguf = file
+                val probe = OmniConvert.probe(file.absolutePath)
+                runOnUiThread {
+                    status.text = "已导入 ${file.name}\n${probe.summary()}\n" +
+                        "点「② 转换并加载」"
+                    output.text = ""
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "import failed", t)
+                runOnUiThread { status.text = "导入失败：" + (t.message ?: t.toString()) }
+            }
+        }
+    }
+
+    private fun copyToModels(uri: Uri): File {
+        val name = queryDisplayName(uri) ?: ("imported-" + System.currentTimeMillis() + ".gguf")
+        val dir = OmniConvert.modelsDir(this)
+        val dst = File(dir, name)
+        // 已经拷过同样大小的文件就复用，别重复写 250MB
+        val resolver = contentResolver
+        resolver.openInputStream(uri).use { ins ->
+            requireNotNull(ins) { "打不开这个文件（可能是云盘占位文件）" }
+            if (dst.exists() && dst.length() > 0) return dst
+            dst.outputStream().use { outs -> ins.copyTo(outs, 1 shl 20) }
+        }
+        return dst
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return c.getString(idx)
+                }
+            }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    // ------------------------------------------------------------------
+    // ② 转换并加载
+    // ------------------------------------------------------------------
+    private fun convertAndLoad() {
+        val gguf = pendingGguf
+        if (gguf == null) {
+            status.text = "先点「① 选模型」选一个 .gguf 文件"
+            return
+        }
+        val out = OmniConvert.targetFor(gguf, this)
+
+        convertBtn.isEnabled = false
+        pickBtn.isEnabled = false
+        runBtn.isEnabled = false
+        status.text = "开始转换 ${gguf.name}…"
+
+        thread(name = "omni-convert") {
+            val t0 = System.currentTimeMillis()
+            val outcome = try {
+                OmniConvert.convert(gguf.absolutePath, out.absolutePath, preferQ8) { d, t, stage ->
+                    if (d == t || d % 8 == 0) {
+                        runOnUiThread { status.text = "转换中 ${d}/${t}  $stage" }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "convert threw", t)
+                runOnUiThread {
+                    status.text = "转换异常：" + (t.message ?: t.toString())
+                    convertBtn.isEnabled = true
+                    pickBtn.isEnabled = true
+                }
+                return@thread
+            }
+
+            if (!outcome.ok) {
+                runOnUiThread {
+                    status.text = "转换失败：" + outcome.error +
+                        "\n（gguf: ${gguf.name}）"
+                    convertBtn.isEnabled = true
+                    pickBtn.isEnabled = true
+                }
+                return@thread
+            }
+
+            val wall = System.currentTimeMillis() - t0
+            runOnUiThread {
+                status.text = "转换完成 ${wall} ms\n" +
+                    "张量 ${outcome.tensors}（原样搬运 ${outcome.passthrough}，" +
+                    "重编码 ${outcome.requantized}）\n" +
+                    "输出 ${"%.1f".format(outcome.outBytes / 1048576.0)} MB → ${out.name}\n" +
+                    "正在加载…"
+            }
+            loadModel(out)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 加载引擎
+    // ------------------------------------------------------------------
+    private fun loadModel(file: File) {
+        thread(name = "omni-load") {
+            try {
+                engine?.close()
+                engine = null
+                val eng = OmniEngine(file.absolutePath)
                 val info = eng.load()
                 engine = eng
-                runOnUiThread { status.text = info }
-            } catch (t: Throwable) {
-                Log.e("Omni", "init failed", t)
                 runOnUiThread {
-                    status.text = "加载失败：" + t.message +
-                        "\n把模型 push 到 " + OmniEngine.defaultModelPath(this)
+                    status.text = info
+                    output.text = ""
+                    convertBtn.isEnabled = true
+                    pickBtn.isEnabled = true
+                    runBtn.isEnabled = true
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "load failed", t)
+                runOnUiThread {
+                    status.text = "加载失败：" + (t.message ?: t.toString())
+                    convertBtn.isEnabled = true
+                    pickBtn.isEnabled = true
                 }
             }
         }
-
-        runBtn.setOnClickListener { runGeneration() }
-        benchBtn.setOnClickListener { runBenchmark() }
     }
 
     private fun runGeneration() {
-        val eng = engine ?: return
+        val eng = engine
+        if (eng == null) {
+            status.text = "还没有加载模型"
+            return
+        }
         val prompt = input.text.toString().ifBlank { "你好" }
         runBtn.isEnabled = false
         output.text = ""
         status.text = "生成中…"
-        // 每次 RUN 都当独立请求：清空 KV 页（多轮对话请用 resetContext(keepPrefixTokens)）
         eng.resetContext(0)
 
         thread(name = "omni-gen") {
@@ -115,14 +341,19 @@ class MainActivity : AppCompatActivity() {
             val total = System.currentTimeMillis() - t0
             val ttft = if (firstTokenAt == 0L) 0 else firstTokenAt - t0
             runOnUiThread {
-                status.text = eng.stats() + "\nTTFT " + ttft + " ms / 总 " + total + " ms / 字数 " + text.length
+                status.text = eng.stats() +
+                    "\nTTFT $ttft ms / 总 $total ms / 字数 ${text.length}"
                 runBtn.isEnabled = true
             }
         }
     }
 
     private fun runBenchmark() {
-        val eng = engine ?: return
+        val eng = engine
+        if (eng == null) {
+            status.text = "还没有加载模型"
+            return
+        }
         benchBtn.isEnabled = false
         thread(name = "omni-bench") {
             val json = eng.benchmark()

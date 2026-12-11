@@ -677,6 +677,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     t0 = time.time()
+
+    # ---- GGUF 直接导入 ----
+    #
+    # 用户手上多半已经是 .gguf（社区分发的主流格式），不该被逼着先转回 HF 目录。
+    # 这里识别到 .gguf 就把工作交给 converter/gguf_import.py ——
+    # 它自己解析 GGUF 的元数据（架构/层数/词表）与量化块，不需要 HF 目录，
+    # 也不需要 llama.cpp。
+    #
+    # 这样 `convert.py --model foo.gguf --out foo.omniex` 就是完整的一条命令。
+    _mp = Path(args.model)
+    if _mp.suffix.lower() == ".gguf":
+        import gguf_import as _gg
+        log("检测到 GGUF 输入，转到 gguf_import 流程：%s" % _mp)
+        return _gg.main([str(_mp), "-o", args.out, "--qtype",
+                         "q8_0" if args.qtype == "q8_0" else "q4_0"])
+
     model_dir = resolve_model_dir(args.model)
     cfg = load_config(model_dir)
     log("模型：%s  hidden=%d layers=%d heads=%d/%d vocab=%d tie=%s" % (

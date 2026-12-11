@@ -32,6 +32,10 @@ add_library(omni_jni SHARED
     ${OMNI_REPO_ROOT}/core_engine/src/omni_accel.cpp
     ${OMNI_REPO_ROOT}/core_engine/src/omni_hybrid.cpp
     ${OMNI_REPO_ROOT}/core_engine/src/omni_proc.cpp
+    # GGUF -> .omniex 转换器。手机上"把模型放进去就能用"全靠它：
+    # Python 版 converter/gguf_import.py 在 Android 上没有解释器可跑。
+    # 这份清单以前没有它，JNI 的 nativeConvert 会直接缺符号。
+    ${OMNI_REPO_ROOT}/core_engine/src/omni_convert.cpp
 )
 
 target_include_directories(omni_jni PRIVATE

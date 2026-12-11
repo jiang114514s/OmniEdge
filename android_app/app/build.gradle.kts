@@ -17,7 +17,13 @@ android {
         versionName = "0.2.1"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            // 从 gradle.properties / -Pomni.abiFilters 读，默认只编 arm64-v8a。
+            // 以前这里写死两个 ABI，gradle.properties 里的 omni.abiFilters
+            // 根本没接线 —— 改属性不生效，是个隐形的坑。
+            val abis = (project.findProperty("omni.abiFilters") as String?)
+                ?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
+                ?: listOf("arm64-v8a")
+            abiFilters += abis
         }
 
         externalNativeBuild {
@@ -51,6 +57,11 @@ android {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // 用 debug 密钥签 release 包。
+            // 目的：让「机房急用」的包能直接 adb install，不需要先配一套 keystore。
+            // 真要上架商店时把这一行换成自己的 signingConfig 即可，
+            // 其余（R8 规则、abiFilters、NDK 参数）都不用动。
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
