@@ -714,6 +714,14 @@ def main(argv=None) -> int:
                 if delta is not None:
                     say("[ci_cpp] %-24s avx2 构建 vs 标量构建 logits max|diff| = %.3e" % (nm, delta))
 
+    # --- Python 侧单元测试（converter 的反量化等）---
+    # C++ 闸门管不到 converter/gguf_import.py。dev.50 的 Q6_K bug 就住在 Python 里：
+    # C++ 全绿、numpy parity 全绿，模型照样答非所问。所以 Python 断言也必须进这条闸门。
+    say("")
+    py_rc = report_python_tests(shadow)
+    if py_rc != 0:
+        failures += 1
+
     elapsed = time.time() - started
     say("")
     # --- 三态汇总：判据是 fail==0 且 skip==0 ---
@@ -757,6 +765,25 @@ def main(argv=None) -> int:
         say("[ci_cpp] 失败：跨语言 parity 不达标（见上）")
         return 1
     return 0
+
+
+def report_python_tests(shadow: Path) -> int:
+    """调 scripts/ci_python.py（tests/test_*.py 里的 Python 侧断言）。
+
+    与 C++ 单测互补：那套闸门只看 core_engine/tests/*.cpp，而 converter/ 是 Python。
+    dev.50 的 Q6_K 反量化 bug 在 Python 里，C++ 全绿也照样漏 —— 所以这份必须并列存在。
+    返回 0 表示全部通过；没有测试文件也算失败（"没有测试"不等于"通过了"）。
+    """
+    script = shadow / "scripts" / "ci_python.py"
+    if not script.exists():
+        say("[ci_cpp] python 单测：找不到 %s，跳过（闸门不完整）" % script)
+        return 1
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(script)],
+                          cwd=str(shadow), capture_output=True)
+    text, _enc = decode_output(proc.stdout + proc.stderr)
+    for line in text.splitlines():
+        say(line)
+    return proc.returncode
 
 
 def report_parity(shadow: Path) -> int:

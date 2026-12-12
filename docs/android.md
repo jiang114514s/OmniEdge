@@ -116,6 +116,19 @@ Llama 这一项**没有归因给引擎算术**：用一份不复用引擎代码�
 差值不来自实现。变体扫描（交错 RoPE、eps、attn scale、gate/up 互换、去掉 RoPE、
 `rope_freqs` 缩放）也都没能把 51 拉回 20 以内，明细见 CHANGELOG dev.50 §3。
 
+再往下拆一层，`The capital of France is` 的下一个 token 分布是这样的（dev.51 实测）：
+
+| 指标 | Llama-3.2-1B-Instruct Q4_0 | Qwen2.5-0.5B-Instruct Q4_0 |
+|---|---|---|
+| `ĠParis` 排名 | 第 11 | 第 0（top-1） |
+| `ĠParis` logit | 11.850 | 17.376 |
+| top-5 | `Ġthe / Ġa / Ġnot / ĠFrance / Ġlocated` | `ĠParis / Ġa / Ġlocated / Ġthe / Ġ______` |
+| 分布熵 | 6.851 nats | 2.533 nats |
+| top-1 概率 | 0.073 | 0.514 |
+
+**正确答案排在第 11，但概率质量摊得太开**。所以这不是乱码，是"输出分布过平"：
+长回答会跑题、复读、答非所问。下一个要验证的是"logit 尺度是否整体偏小"。
+
 **因此 App 的处理是**：llama 架构可以转换、可以运行，但加载后日志/info 里给出明确提示，
 并且用 `scripts/verify_model.py` 就能把它判成 FAIL。不写成"已支持"。
 
@@ -152,6 +165,17 @@ python scripts/verify_model.py MODEL.omniex TOKENIZER.json
 `scripts/verify_model.py` 的文件头把这条教训写死了：这种自检抓不到"位被丢弃"，
 必须拿**同一份权重的另一种量化**当真值交叉比对。C++ 侧（`omni_convert.cpp:deq_q6_k`）
 一直是对的，坏的只有 Python 导入器。
+
+**现在这条已经钉在闸门上了**（dev.51）：`tests/test_gguf_dequant.py` 用 11 条断言守 Q6_K，
+判据来自 ggml 规范（"每一位都必须影响输出"、"全 0 块必须解出 -32 而不是 0"、
+"16 个 scale 不能共用"），而不是抄实现；`scripts/ci_cpp.py` 顺带跑 `scripts/ci_python.py`，
+所以 `converter/` 里的 Python 代码也在同一条闸门里：
+
+```
+[CHECK-SITES] 11  ([OK] 11 / [FAIL] 0 / [SKIP] 0)
+[ci_python] 汇总：[OK] 11 / [FAIL] 0，2/2 份通过
+[ci_cpp] 汇总：[OK] 93 / [FAIL] 0 / [SKIP] 0
+```
 
 ## 1. 装 APK
 
