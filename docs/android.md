@@ -22,6 +22,60 @@
 转换器是**同一份 C++ 代码**在 PC（`tools/omni_convert.cpp`）和手机（JNI）上跑，
 所以"PC 上转得动、手机上转不动"这类问题不会出现。
 
+## 0.1 为什么"能跑"不等于"能用"：对话模板是硬要求
+
+这是 dev.48 交付后真机上踩到的问题，写在这里免得下一个人再踩一遍。
+
+**症状**：模型能加载、转换成功、有 token 出来，但问「你是谁」回答一段英文废话 / 答非所问。
+
+**原因**：Qwen2.5-0.5B-Instruct 是**指令微调**模型，它只在 ChatML 结构里才扮演助手。
+把用户原文直接喂进去，模型会把这句话当成待续写的语料，于是开始"创作"。
+
+同一份权重、同一个引擎，只改输入拼法：
+
+| 输入 | 输出 |
+|---|---|
+| `你是谁`（裸文本） | ？我叫什么？ 请根据你自己的理解，用英语写一篇短文，Panel |
+| `<\|im_start\|>user\n你是谁<\|im_end\|>\n<\|im_start\|>assistant\n` | 我是来自阿里云的Qwen，一个AI助手。我被设计为帮助用户解决各种问题和提供信息…… |
+
+所以 App 里 `QwenChat.kt` 负责拼这段模板（含默认系统提示与多轮历史），
+`MainActivity` 走 `history → buildPrompt → encode → generate`。
+
+**推论 1**：模板里的 `<|im_start|>` / `<|im_end|>` 必须被分词器当成**单个 token**
+（151644 / 151645），而不是被切成 `<`、`|`、`im`…… 这依赖 `.omniex` 的 META 里带上完整
+`tokenizer.json`（vocab + merges + added_tokens）。缺了就会退化成逐字节分词，输出必定乱码。
+
+**推论 2**：生成必须在 `<|im_end|>` 停。eos 从 META 的 `special_tokens.eos_token_id` 读，
+**不能写死**：Qwen2.5-Instruct 是 151645，base 模型是 151643。
+（dev.49 之前 `omni_cli` 完全没有这个判断，输出尾巴会接上 `<|endoftext|>Human: …`。）
+
+**推论 3**：想自己复现或调试，用仓库里的 `tools/qwen_bpe.py`：
+
+```bash
+# 自检：往返编码 + 特殊 token 常量
+python tools/qwen_bpe.py --tokenizer tokenizer.json selftest
+
+# 套模板编码 → 直接跑一句 → 解码成人话
+python tools/qwen_bpe.py --tokenizer tokenizer.json --cli build/omni_cli.exe \
+    --model m.omniex --max-tokens 72 --temp 0.3 ask "你是谁"
+```
+
+## 0.2 精度选择：Q4_0 还是 Q8_0（实测，不是猜）
+
+只有**需要重编码**的源类型（`Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_K/Q4_1/Q5_0/Q5_1/Q8_1/BF16`）
+受这个开关影响；`Q4_0/Q8_0/F16/F32` 是字节原样搬运，选什么都一样。
+
+真实 Qwen2.5-0.5B-Instruct 权重，208 token 中文技术散文，困惑度（越低越好）：
+
+| 转换路径 | 产物体积 | PPL ↓ |
+|---|---|---|
+| `Q4_K_M` → Q8_0 | 674.5 MB | **82.35** |
+| `Q4_0` GGUF 原样搬运（零损失） | 427.8 MB | 87.03 |
+| `Q4_K_M` → Q4_0 | 428.3 MB | 95.40 |
+
+结论：重编码成 Q4_0 等于量化两次，比 Q8_0 差 **13.7%**。App 里那个勾选框默认就是 Q8_0；
+手机内存吃紧（比如 3 GB 机型跑 1.5B）时再手动取消勾选换 Q4_0。
+
 ## 1. 装 APK
 
 ```bash

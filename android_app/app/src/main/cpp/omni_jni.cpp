@@ -98,11 +98,36 @@ std::string jstr(JNIEnv* env, jstring s) {
 }
 
 // ---------------------------------------------------------------------------
-// 采样：temperature -> top-k -> top-p -> 轮盘赌
+// 采样：重复惩罚 -> temperature -> top-k -> top-p -> 轮盘赌
 // 固定 rng 种子，同 prompt 同参数可复现（benchmark 需要）。
+//
+// 为什么要重复惩罚：0.5B 这类小模型最显眼的缺陷不是"不聪明"，而是**复读**。
+// 实测（Qwen2.5-0.5B，问 mmap）：
+//   Mmap是Linux系统中的一种内存映像技术，它允许用户空间程序访问和操作用户空间的内存。
+//   在Linux内核中，通过mmap函数可以实现对用户空间内存的访问和操作，从而实现对用户空间内存的访问和操作。
+// 后半句就是同一个短语绕两圈。惩罚掉最近读到的 token 能把这类循环破掉，
+// 而且它**不改变权重**，只是别让采样一直挑同一个词 —— 不属于"调参掩盖精度问题"。
+//
+// 参数为什么写死：1.15 / 最近 64 个 token 是 llama.cpp 的常用默认量级，
+// 对 0.5B 已足够；暴露成可调参数会让 Params/JNI 签名一起变，
+// 而目前没有任何实测证据表明别的取值更好。
 // ---------------------------------------------------------------------------
-int sample_token(const float* logits, int n, float temperature, int top_k, float top_p,
+constexpr float kRepeatPenalty = 1.15f;
+constexpr int   kRepeatLastN   = 64;
+
+int sample_token(float* logits, int n, float temperature, int top_k, float top_p,
+                 float repeat_penalty, const int32_t* recent, int n_recent,
                  std::mt19937& rng) {
+    // 惩罚只作用于"最近出现过的" token：正 logit 除以 penalty，负 logit 乘 penalty，
+    // 这样无论正负都被推向更低的相对概率（llama.cpp 同款做法）。
+    if (repeat_penalty > 1.0f && recent != nullptr && n_recent > 0) {
+        for (int i = 0; i < n_recent; ++i) {
+            const int id = recent[i];
+            if (id < 0 || id >= n) continue;
+            float& v = logits[id];
+            v = (v > 0.0f) ? v / repeat_penalty : v * repeat_penalty;
+        }
+    }
     if (temperature <= 0.0f) {
         return static_cast<int>(std::max_element(logits, logits + n) - logits);   // greedy
     }
@@ -255,15 +280,26 @@ Java_com_omniedge_demo_OmniEngine_nativeGenerate(JNIEnv* env, jobject /*thiz*/, 
     if (!s->runner.prefill(ids.data(), static_cast<int>(n), &s->logits)) return JNI_FALSE;
     s->pos += static_cast<int>(n);
 
+    // 重复惩罚的观察窗口：以 prompt 尾部为起点，之后每生成一个就推进一格。
+    std::vector<int32_t> recent;
+    recent.reserve(static_cast<size_t>(kRepeatLastN) + 1);
+    for (jsize i = (n > kRepeatLastN ? n - kRepeatLastN : 0); i < n; ++i) {
+        recent.push_back(ids[static_cast<size_t>(i)]);
+    }
+
     for (int i = 0; i < max_tokens; ++i) {
         if (s->pos >= s->max_ctx) break;
         const int next = sample_token(s->logits.data(), s->vocab, temperature, top_k, top_p,
-                                      s->rng);
+                                      kRepeatPenalty, recent.data(),
+                                      static_cast<int>(recent.size()), s->rng);
         env->CallVoidMethod(sink, on_token, static_cast<jint>(next));
         if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
 
         // 终止条件用 META 里的 eos（Qwen2.5 = 151645）；解析不到时退化为 Qwen 的默认值
         if (next == (s->eos_id >= 0 ? s->eos_id : 151645)) break;
+
+        recent.push_back(next);
+        if (recent.size() > static_cast<size_t>(kRepeatLastN)) recent.erase(recent.begin());
 
         if (!s->runner.decode(next, s->pos, &s->logits)) break;
         s->pos += 1;
@@ -285,7 +321,8 @@ Java_com_omniedge_demo_OmniEngine_nativeBenchmark(JNIEnv* env, jobject /*thiz*/,
     const double before = s->runner.stats().decode_ms;
     const int before_tokens = s->runner.stats().decode_tokens;
     for (int i = 0; i < steps && s->pos < s->max_ctx; ++i) {
-        const int next = sample_token(s->logits.data(), s->vocab, 0.0f, 1, 1.0f, s->rng);
+        const int next = sample_token(s->logits.data(), s->vocab, 0.0f, 1, 1.0f,
+                                      1.0f, nullptr, 0, s->rng);
         s->runner.decode(next, s->pos, &s->logits);
         s->pos += 1;
     }

@@ -43,6 +43,19 @@ class OmniEngine(private val modelPath: String) {
 
     val isReady: Boolean get() = handle != 0L
 
+    /** 分词器词表大小。256 表示退化成"每字节一个 token"的占位实现。 */
+    val tokenizerSize: Int get() = tokenizer?.size() ?: 0
+
+    /**
+     * 是不是**真的**分词器。
+     *
+     * 为什么要把这个单独暴露出来：从 GGUF 转出来的模型如果 META 里没有词表，
+     * 分词器会静默退化成 byteLevel(256)。这时模型照样加载、照样吐 token，
+     * 但输入被拆成裸字节、输出是一串重复 id —— 用户看到的就是"胡说八道"。
+     * 静默降级比报错更坏，所以上层拿它来挡住生成并明确提示。
+     */
+    val hasRealTokenizer: Boolean get() = tokenizerSize > 256
+
     fun load(params: Params = Params()): String {
         check(handle == 0L) { "已经加载过了，先 close()" }
         val file = File(modelPath)
@@ -55,6 +68,13 @@ class OmniEngine(private val modelPath: String) {
         val metaJson = if (metaBytes == null) "{}" else String(metaBytes, Charsets.UTF_8)
         tokenizer = Tokenizer.fromMeta(metaJson) ?: Tokenizer.byteLevel(256)
         loadInfo = nativeInfo(handle) + " tokenizer=" + (tokenizer?.size() ?: 0)
+        if (!hasRealTokenizer) {
+            // 不抛异常（权重本身是好的，BENCH 仍可跑），但要把话说清楚
+            loadInfo += "\n⚠ 分词器缺失：META 里没有 tokenizer.json.model.vocab，" +
+                "已退化成逐字节模式，输出一定是乱码。\n" +
+                "请用这个版本的 App 重新转换 .gguf（旧版转出来的 .omniex 不带词表）。"
+            Log.w(TAG, "tokenizer fallback engaged: size=" + tokenizerSize)
+        }
         Log.i(TAG, loadInfo)
         return loadInfo
     }

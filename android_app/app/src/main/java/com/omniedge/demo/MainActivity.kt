@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -39,14 +40,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var input: EditText
     private lateinit var output: TextView
     private lateinit var status: TextView
+    private lateinit var q8Box: CheckBox
 
     private var engine: OmniEngine? = null
     private var pendingGguf: File? = null      // 已选好、还没转的 GGUF
     private var preferQ8 = false               // K 系列重编码成 Q8_0？
+    private val history = mutableListOf<QwenChat.Turn>()   // 对话历史（ChatML 用）
 
     companion object {
         private const val REQ_PICK_GGUF = 1001
         private const val TAG = "Omni"
+        /** 保留最近 6 条消息（3 轮）。每轮都要重新 prefill，历史越长越慢。 */
+        private const val MAX_HISTORY_TURNS = 6
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,6 +77,18 @@ class MainActivity : AppCompatActivity() {
         row1.addView(pickBtn, lp(weight = 1f))
         row1.addView(convertBtn, lp(weight = 1f))
         root.addView(row1, lp())
+
+        // Q8_0 vs Q4_0：只对"必须重编码"的源类型（Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_K…）有意义。
+        // Q4_0 / Q8_0 / F16 / F32 的 GGUF 是字节原样搬运，这个开关对它没有影响。
+        // 默认勾选：真实权重上实测困惑度差别明显（见 CHANGELOG），而 0.5B 多花的一百多 MB
+        // 在手机上不是问题 —— 以前默认 Q4_0 是只想着体积和速度，代价是模型变笨。
+        q8Box = CheckBox(this).apply {
+            text = "重编码时用 Q8_0（更准，体积约 2×；不勾则用 Q4_0 更省内存）"
+            textSize = 12f
+            isChecked = true
+        }
+        root.addView(q8Box, lp())
+        preferQ8 = q8Box.isChecked
 
         input = EditText(this).apply {
             hint = "输入 prompt，例如：用一句话解释什么是 mmap"
@@ -244,6 +261,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val out = OmniConvert.targetFor(gguf, this)
+        preferQ8 = q8Box.isChecked    // 每次转换都读一次，别让用户改了开关却没生效
 
         convertBtn.isEnabled = false
         pickBtn.isEnabled = false
@@ -301,12 +319,17 @@ class MainActivity : AppCompatActivity() {
                 val eng = OmniEngine(file.absolutePath)
                 val info = eng.load()
                 engine = eng
+                history.clear()
                 runOnUiThread {
                     status.text = info
                     output.text = ""
                     convertBtn.isEnabled = true
                     pickBtn.isEnabled = true
                     runBtn.isEnabled = true
+                    // 旧版 App（词表修复之前）转出来的 .omniex 里没有 tokenizer，
+                    // 加载能成功但生成必然是乱码。发现这种情况就自动用同名 .gguf 重转一次，
+                    // 不让用户自己去猜"为什么它胡说"。
+                    if (!eng.hasRealTokenizer) maybeReconvert(file)
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "load failed", t)
@@ -319,13 +342,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 当前 .omniex 缺词表时，找同名 .gguf 重新转换。找不到就只报错，不假装没事。 */
+    private fun maybeReconvert(loaded: File) {
+        val gguf = OmniConvert.listGguf(this).firstOrNull {
+            OmniConvert.targetFor(it, this).absolutePath == loaded.absolutePath
+        }
+        if (gguf == null) {
+            status.text = status.text.toString() +
+                "\n\n没有找到对应的 .gguf 源文件，无法自动重转。" +
+                "请点「① 选模型」重新选一次。"
+            return
+        }
+        status.text = status.text.toString() + "\n\n检测到旧格式产物，正用 ${gguf.name} 重新转换…"
+        pendingGguf = gguf
+        convertAndLoad()
+    }
+
     private fun runGeneration() {
         val eng = engine
         if (eng == null) {
             status.text = "还没有加载模型"
             return
         }
-        val prompt = input.text.toString().ifBlank { "你好" }
+        // 退化分词器下生成出来的必然是乱码，宁可挡住也不给用户一个"能跑但胡说"的假象
+        if (!eng.hasRealTokenizer) {
+            status.text = "分词器缺失（当前 tokenizer=${eng.tokenizerSize}，即逐字节占位实现），" +
+                "生成结果一定是乱码。\n请重新转换模型：点「① 选模型」重新选一次 .gguf，" +
+                "再点「② 转换并加载」。"
+            return
+        }
+
+        val userText = input.text.toString().ifBlank { "你好" }
+        history.add(QwenChat.Turn("user", userText))
+        QwenChat.trim(history, MAX_HISTORY_TURNS)
+        // 关键：套 ChatML 模板。直接把裸文本喂进去，模型会当成语料续写（答非所问）。
+        val prompt = QwenChat.buildPrompt(history)
+
         runBtn.isEnabled = false
         output.text = ""
         status.text = "生成中…"
@@ -340,9 +392,16 @@ class MainActivity : AppCompatActivity() {
             }
             val total = System.currentTimeMillis() - t0
             val ttft = if (firstTokenAt == 0L) 0 else firstTokenAt - t0
+            val answer = text.trim()
+            if (answer.isNotEmpty()) {
+                history.add(QwenChat.Turn("assistant", answer))
+                QwenChat.trim(history, MAX_HISTORY_TURNS)
+            }
             runOnUiThread {
+                input.setText("")
                 status.text = eng.stats() +
-                    "\nTTFT $ttft ms / 总 $total ms / 字数 ${text.length}"
+                    "\nTTFT $ttft ms / 总 $total ms / 字数 ${text.length}" +
+                    " / 历史 ${history.size} 条（prompt ${prompt.length} 字符）"
                 runBtn.isEnabled = true
             }
         }

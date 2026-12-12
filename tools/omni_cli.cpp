@@ -152,6 +152,21 @@ int cmd_logits(omni::Qwen2Runner& runner, const std::vector<int32_t>& tokens) {
 // 从给定 token id 继续生成（供外部脚本做"真实文本"验证用）：
 //   omni_cli gen MODEL "1,2,3" max_tokens temperature
 // 输出形如：IDS <n>\n<id> <id> ...
+// 从 META 里取 eos token id。
+//
+// 为什么不能写死：Qwen2.5 的 eos 是 151645（<|im_end|>），而 base 模型是 151643
+// （<|endoftext|>），别的家族又不一样。写死 151645 会在换模型时静默跑飞。
+// 这里做的是最小解析：找 "eos_token_id" 之后第一个整数。META 里出现多次也无妨，
+// 我们写进去的那份排在前面。
+static int meta_eos_id(const std::string& meta) {
+    const std::string key = "\"eos_token_id\"";
+    size_t p = meta.find(key);
+    if (p == std::string::npos) return -1;
+    p = meta.find(':', p + key.size());
+    if (p == std::string::npos) return -1;
+    return std::atoi(meta.c_str() + p + 1);
+}
+
 int cmd_gen(omni::Qwen2Runner& runner, const std::string& csv, int max_tokens, float temperature) {
     std::vector<int32_t> ids;
     size_t start = 0;
@@ -176,7 +191,25 @@ int cmd_gen(omni::Qwen2Runner& runner, const std::string& csv, int max_tokens, f
     std::mt19937 rng(12345);
     std::vector<int> out;
     int pos = static_cast<int>(ids.size());
+    // 与 JNI 路径保持一致：撞到 eos 就停，且 eos 本身不计入输出。
+    // 少了这一步，会接着编 "<|endoftext|>Human: ..." 之类的下一轮对话 ——
+    // 看着像模型坏了，其实是没人告诉它"说完了"。
+    const int eos = meta_eos_id(runner.file().meta_json());
+
+    // 重复惩罚：与 android_app/app/src/main/cpp/omni_jni.cpp 同参数同公式，
+    // 这样"桌面端看到的输出"与"手机上看到的输出"才是同一回事。
+    constexpr float kRepeatPenalty = 1.15f;
+    constexpr int   kRepeatLastN   = 64;
+    std::vector<int32_t> recent(ids.end() - std::min<size_t>(ids.size(), kRepeatLastN), ids.end());
+
     for (int step = 0; step < max_tokens; ++step) {
+        if (temperature > 0.0f) {
+            for (int32_t id : recent) {
+                if (id < 0 || id >= runner.vocab_size()) continue;
+                float& v = logits[static_cast<size_t>(id)];
+                v = (v > 0.0f) ? v / kRepeatPenalty : v * kRepeatPenalty;
+            }
+        }
         int next = 0;
         if (temperature <= 0.0f) {
             for (int v = 1; v < runner.vocab_size(); ++v) if (logits[v] > logits[next]) next = v;
@@ -202,7 +235,10 @@ int cmd_gen(omni::Qwen2Runner& runner, const std::string& csv, int max_tokens, f
                 if (r <= 0.0) { next = cand[i].second; break; }
             }
         }
+        if (eos >= 0 && next == eos) break;
         out.push_back(next);
+        recent.push_back(next);
+        if (recent.size() > static_cast<size_t>(kRepeatLastN)) recent.erase(recent.begin());
         if (!runner.decode(next, pos++, &logits)) break;
     }
 
