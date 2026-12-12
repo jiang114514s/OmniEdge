@@ -174,6 +174,10 @@ private:
     int n_layer_ = 0, n_head_ = 0, n_kv_head_ = 0, head_dim_ = 0, hidden_ = 0;
     int ffn_dim_ = 0, vocab_size_ = 0, max_tokens_ = 0;
     float rope_theta_ = 1000000.0f;
+    // RMSNorm 的 eps。不同家族不同：qwen2 是 1e-6、llama-2/3 是 1e-5、gemma 是 1e-6。
+    // 以前写死 1e-6f 等于只对 qwen 系成立；现在从 META 的 "rms_eps" 读，
+    // 老产物没有该字段时退回 1e-6（与旧行为一致，不会让已有模型变差）。
+    float rms_eps_ = 1e-6f;
 
     std::vector<TensorView> layer_w_;      // 每层 kLayerTensors 个张量，顺序见 layer_forward
     std::vector<TensorView> layer_b_;      // 可选的 q/k/v bias（Qwen2 有，Llama 没有）

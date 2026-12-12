@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
     private var engine: OmniEngine? = null
     private var pendingGguf: File? = null      // 已选好、还没转的 GGUF
     private var preferQ8 = false               // K 系列重编码成 Q8_0？
-    private val history = mutableListOf<QwenChat.Turn>()   // 对话历史（ChatML 用）
+    private val history = mutableListOf<ChatTemplate.Turn>()   // 对话历史（ChatML 用）
 
     companion object {
         private const val REQ_PICK_GGUF = 1001
@@ -364,19 +364,21 @@ class MainActivity : AppCompatActivity() {
             status.text = "还没有加载模型"
             return
         }
-        // 退化分词器下生成出来的必然是乱码，宁可挡住也不给用户一个"能跑但胡说"的假象
-        if (!eng.hasRealTokenizer) {
-            status.text = "分词器缺失（当前 tokenizer=${eng.tokenizerSize}，即逐字节占位实现），" +
-                "生成结果一定是乱码。\n请重新转换模型：点「① 选模型」重新选一次 .gguf，" +
-                "再点「② 转换并加载」。"
+        // 模型与分词器是否真的能"说人话"。不能就挡住并说明，绝不先跑起来再胡说。
+        val why = eng.runnableReason()
+        if (why != null) {
+            status.text = "这个模型当前无法正确运行：\n" + why +
+                "\n\n（BENCH 仍可跑：它只测吞吐，不看语义。）"
             return
         }
 
         val userText = input.text.toString().ifBlank { "你好" }
-        history.add(QwenChat.Turn("user", userText))
-        QwenChat.trim(history, MAX_HISTORY_TURNS)
-        // 关键：套 ChatML 模板。直接把裸文本喂进去，模型会当成语料续写（答非所问）。
-        val prompt = QwenChat.buildPrompt(history)
+        history.add(ChatTemplate.Turn("user", userText))
+        ChatTemplate.trim(history, MAX_HISTORY_TURNS)
+        // 关键：模板来自模型自己的 chat_template（ChatML / Llama-3 / [INST] / 续写），
+        // 不是写死的家族假设。用错模板的模型不会报错，只会答非所问。
+        val spec = eng.chatSpec ?: ChatTemplate.detect(null) { false }
+        val prompt = ChatTemplate.build(spec, history)
 
         runBtn.isEnabled = false
         output.text = ""
@@ -394,8 +396,8 @@ class MainActivity : AppCompatActivity() {
             val ttft = if (firstTokenAt == 0L) 0 else firstTokenAt - t0
             val answer = text.trim()
             if (answer.isNotEmpty()) {
-                history.add(QwenChat.Turn("assistant", answer))
-                QwenChat.trim(history, MAX_HISTORY_TURNS)
+                history.add(ChatTemplate.Turn("assistant", answer))
+                ChatTemplate.trim(history, MAX_HISTORY_TURNS)
             }
             runOnUiThread {
                 input.setText("")

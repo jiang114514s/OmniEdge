@@ -75,6 +75,35 @@ def chat_prompt(user: str, system: str = DEFAULT_SYSTEM, history: list[tuple[str
     return "".join(sb)
 
 
+LLAMA3_SYSTEM = "You are a helpful assistant."
+
+
+def llama3_prompt(user: str, system: str = LLAMA3_SYSTEM,
+                  history: list[tuple[str, str]] | None = None) -> str:
+    """Llama-3.x 的 prompt，照抄官方 chat_template 的结构。
+
+    与 ChatTemplate.kt 的 buildLlama3 逐字节对齐：BOS + system（含日期两行）
+    + 每轮 <|start_header_id|>role<|end_header_id|>\\n\\n内容<|eot_id|> + assistant 头。
+    桌面端用这个函数跑通，App 里那段 Kotlin 才算被验证过（两边拼出来必须是同一串）。
+    """
+    sb = ["<|begin_of_text|>"]
+    if system:
+        today = __import__("datetime").date.today().strftime("%d %b %Y")
+        sb.append("<|start_header_id|>system<|end_header_id|>\n\n")
+        sb.append("Cutting Knowledge Date: December 2023\n")
+        sb.append(f"Today Date: {today}\n\n")
+        sb.append(system)
+        sb.append("<|eot_id|>")
+    for role, content in (history or []):
+        sb.append(f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>")
+    sb.append(f"<|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|>")
+    sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    return "".join(sb)
+
+
+TEMPLATES = {"chatml": chat_prompt, "llama3": llama3_prompt}
+
+
 class QwenBPE:
     def __init__(self, path: str):
         with open(path, encoding="utf-8") as f:
@@ -183,11 +212,19 @@ def selftest(tok: QwenBPE) -> int:
         ok = back == s
         bad += 0 if ok else 1
         print(f"  {'[OK ]' if ok else '[BAD]'} {s!r} -> {ids} -> {back!r}")
-    for name, expect in (("<|im_start|>", IM_START_ID_EXPECT), ("<|im_end|>", IM_END_ID_EXPECT)):
+
+    # 控制 token 的 id 按词表实测，不写死：不同家族完全不同
+    # （Qwen2.5 的 <|im_end|> 是 151645，Llama-3 的 <|eot_id|> 是 128009）。
+    for name in ("<|im_start|>", "<|im_end|>", "<|start_header_id|>", "<|eot_id|>",
+                 "<|begin_of_text|>", "<|end_of_text|>"):
         got = tok.vocab.get(name)
-        ok = got == expect
-        bad += 0 if ok else 1
-        print(f"  {'[OK ]' if ok else '[BAD]'} {name} = {got} (expect {expect})")
+        if got is None:
+            print(f"  [ -- ] {name} 不在词表（这个家族没有它）")
+        else:
+            single = tok.encode(name) == [got]
+            bad += 0 if single else 1
+            print(f"  {'[OK ]' if single else '[BAD]'} {name} = {got}"
+                  f"{'' if single else '（但 encode 结果不是单 token！）'}")
     return 0 if bad == 0 else 1
 
 
@@ -196,13 +233,16 @@ def main(argv=None) -> int:
     ap.add_argument("--tokenizer", required=True, help="HuggingFace tokenizer.json")
     ap.add_argument("--cli", default="", help="omni_cli 路径（ask 子命令需要）")
     ap.add_argument("--model", default="", help=".omniex 路径（ask 子命令需要）")
+    ap.add_argument("--template", default="chatml", choices=sorted(TEMPLATES.keys()),
+                    help="对话模板：chatml（Qwen 系）/ llama3（Llama-3.x）")
     ap.add_argument("--max-tokens", type=int, default=96)
     ap.add_argument("--temp", type=float, default=0.7)
-    ap.add_argument("cmd", choices=["selftest", "encode", "chat", "decode", "ask"])
+    ap.add_argument("cmd", choices=["selftest", "encode", "chat", "decode", "ask", "prompt"])
     ap.add_argument("text", nargs="?", default="")
     args = ap.parse_args(argv)
 
     tok = QwenBPE(args.tokenizer)
+    mk = TEMPLATES[args.template]
     if args.cmd == "selftest":
         return selftest(tok)
 
@@ -210,8 +250,13 @@ def main(argv=None) -> int:
         print(",".join(map(str, tok.encode(args.text))))
         return 0
 
+    if args.cmd == "prompt":
+        # 打印模板原文（肉眼比对 App 拼出来的是不是同一串）
+        print(mk(args.text))
+        return 0
+
     if args.cmd == "chat":
-        print(",".join(map(str, tok.encode(chat_prompt(args.text)))))
+        print(",".join(map(str, tok.encode(mk(args.text)))))
         return 0
 
     if args.cmd == "decode":
@@ -223,7 +268,7 @@ def main(argv=None) -> int:
     if not (args.cli and args.model):
         print("ask 需要 --cli 和 --model", file=sys.stderr)
         return 2
-    ids = tok.encode(chat_prompt(args.text))
+    ids = tok.encode(mk(args.text))
     csv = ",".join(map(str, ids))
     proc = subprocess.run([args.cli, "gen", args.model, csv, str(args.max_tokens), str(args.temp)],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")

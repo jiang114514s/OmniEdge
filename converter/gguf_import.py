@@ -323,30 +323,6 @@ def deq_q5_k(raw: bytes) -> np.ndarray:
     return _finite(out.ravel())
 
 
-def deq_q6_k(raw: bytes) -> np.ndarray:
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 210)
-    ql = a[:, :128].astype(np.uint8)
-    qh = a[:, 128:192].astype(np.uint8)
-    scales = a[:, 192:208]
-    d = _f16(a[:, 208:210].tobytes())
-    out = np.empty((a.shape[0], 256), dtype=np.float32)
-    for half in range(2):
-        seg = ql[:, half * 64:(half + 1) * 64]
-        for i in range(4):
-            lo = (seg[:, i * 16:(i + 1) * 16] & 0x0F).astype(np.int16)
-            hi = ((seg[:, i * 16:(i + 1) * 16] >> 4) & 0x0F).astype(np.int16)
-            hs = qh[:, (half * 4 + i) * 8:(half * 4 + i + 1) * 8].astype(np.int16)
-            # 每 8 个元素取 2 bit
-            h_lo = ((hs >> 0) & 3) * 16
-            h_hi = ((hs >> 2) & 3) * 16
-            base = half * 128 + i * 32
-            out[:, base:base + 16] = (lo - 32 + h_lo).astype(np.float32) * \
-                scales[:, half * 8 + i, None].astype(np.int8).astype(np.float32)
-            out[:, base + 16:base + 32] = (hi - 32 + h_hi).astype(np.float32) * \
-                scales[:, half * 8 + i, None].astype(np.int8).astype(np.float32)
-    return (out * d[:, None]).ravel()
-
-
 def deq_q2_k(raw: bytes) -> np.ndarray:
     """GGML Q2_K：256 元素 / 84 字节。
 
@@ -385,35 +361,45 @@ def deq_q6_k(raw: bytes) -> np.ndarray:
 
     布局：ql(128) + qh(64) + scales(16, int8) + d(2)
     每 128 个元素（half）用 64 字节 ql、32 字节 qh、8 个 int8 scale。
+
+    与 ggml 的 dequantize_row_q6_K 逐行对齐（omni_convert.cpp:deq_q6_k 同构）：
+
+        for n in (0, 128):            # 两个 half
+          for l in 0..31:
+            is = l / 16
+            q1 = (ql[l]    & 0xF) | (((qh[l] >> 0) & 3) << 4) - 32
+            q2 = (ql[l+32] & 0xF) | (((qh[l] >> 2) & 3) << 4) - 32
+            q3 = (ql[l]   >> 4  ) | (((qh[l] >> 4) & 3) << 4) - 32
+            q4 = (ql[l+32]>> 4  ) | (((qh[l] >> 6) & 3) << 4) - 32
+            y[l+0]=d*sc[is+0]*q1; y[l+32]=d*sc[is+2]*q2
+            y[l+64]=d*sc[is+4]*q3; y[l+96]=d*sc[is+6]*q4
+          y += 128; ql += 64; qh += 32; sc += 8
+
+    注意：旧实现把每个字节的高 2 位（qh 的 >>4/>>6）和 ql 的高半字节整块丢掉了，
+    解出来的元素有 1/4 直接是 0、其余数值也偏小 —— 表现为"模型能跑但答非所问"。
     """
     a = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 210)
-    ql = a[:, :128].astype(np.uint8)
-    qh = a[:, 128:192].astype(np.uint8)
+    nb = a.shape[0]
+    ql = a[:, :128]
+    qh = a[:, 128:192]
     scales = a[:, 192:208].astype(np.int8).astype(np.float32)
     d = _f16(a[:, 208:210].tobytes())
 
-    nb = a.shape[0]
     out = np.empty((nb, 256), dtype=np.float32)
     for half in range(2):
-        ql_seg = ql[:, half * 64:(half + 1) * 64]        # 64 字节 -> 128 元素
-        qh_seg = qh[:, half * 32:(half + 1) * 32]        # 32 字节 -> 高 2 位
-        for i in range(8):
-            # 每 8 个元素一组，用 1 个 scale
-            lo4 = (ql_seg[:, i * 8:(i + 1) * 8] & 0x0F).astype(np.int16)
-            hi4 = ((ql_seg[:, i * 8:(i + 1) * 8] >> 4) & 0x0F).astype(np.int16)
-            h = qh_seg[:, i * 4:(i + 1) * 4].astype(np.int16)
-            # 每字节 4 个 2bit -> 4 个元素的高位
-            h2 = np.zeros((nb, 8), dtype=np.int16)
-            for k in range(4):
-                h2[:, k * 2] = (h[:, k] & 3)
-                h2[:, k * 2 + 1] = ((h[:, k] >> 2) & 3)
-            # 组内 8 个：前 4 个来自 lo4 的前 4，后 4 个来自 lo4 的后 4
-            v = np.empty((nb, 8), dtype=np.float32)
-            sc = scales[:, half * 8 + i]
-            v[:, :4] = (lo4[:, :4] + ((h2[:, :4]) << 4) - 32).astype(np.float32)
-            v[:, 4:] = (lo4[:, 4:] + ((h2[:, 4:]) << 4) - 32).astype(np.float32)
-            base = half * 128 + i * 8
-            out[:, base:base + 8] = v * sc[:, None]
+        ql_s = ql[:, half * 64:(half + 1) * 64]
+        qh_s = qh[:, half * 32:(half + 1) * 32]
+        for l in range(32):
+            is_ = l // 16
+            q1 = (ql_s[:, l] & 0x0F).astype(np.int32) | (((qh_s[:, l] >> 0) & 3).astype(np.int32) << 4)
+            q2 = (ql_s[:, l + 32] & 0x0F).astype(np.int32) | (((qh_s[:, l] >> 2) & 3).astype(np.int32) << 4)
+            q3 = (ql_s[:, l] >> 4).astype(np.int32) | (((qh_s[:, l] >> 4) & 3).astype(np.int32) << 4)
+            q4 = (ql_s[:, l + 32] >> 4).astype(np.int32) | (((qh_s[:, l] >> 6) & 3).astype(np.int32) << 4)
+            base = half * 128 + l
+            out[:, base + 0] = (q1 - 32) * scales[:, half * 8 + is_ + 0]
+            out[:, base + 32] = (q2 - 32) * scales[:, half * 8 + is_ + 2]
+            out[:, base + 64] = (q3 - 32) * scales[:, half * 8 + is_ + 4]
+            out[:, base + 96] = (q4 - 32) * scales[:, half * 8 + is_ + 6]
     # 用 float64 收尾再转回：fp32 中间结果遇到极端 d（比如测试里随机字节解出的
     # 65504）会溢出成 inf。真实文件不会有这种 d，但解码器不该产出 inf ——
     # 一个 inf 会顺着整条前向传播把输出污染成 NaN，比直接报错更难查。
@@ -718,6 +704,13 @@ def build_gguf_meta(cfg: ModelConfig, gg: "GGUFFile", src: Path, args) -> dict:
                   "embed": "q8_0", "lm_head": "q8_0", "norm": "f32"},
         "rope_theta": cfg.rope_theta,
         "tied_embeddings": cfg.tie_word_embeddings,
+        # ---- 这三项决定"换个模型还能不能说人话"（与 C++ 转换器保持一致）----
+        # rms_eps：qwen2=1e-6 / llama-3=1e-5，引擎按这里读，不再写死。
+        # tokenizer_pre：预切分方言（qwen2 / llama3 / gpt2…），决定切分正则。
+        # chat_template：GGUF 里带的 Jinja 原文，App 据此挑对话模板。
+        "rms_eps": kv.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6),
+        "tokenizer_pre": kv.get("tokenizer.ggml.pre", ""),
+        "chat_template": kv.get("tokenizer.chat_template", ""),
         "gguf": {
             "architecture": kv.get("general.architecture"),
             "name": kv.get("general.name"),

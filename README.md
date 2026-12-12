@@ -368,6 +368,33 @@ adb push Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
 裸文本喂进去会被当成待续写的语料。实测同一份权重：裸文本问「你是谁」→
 「？我叫什么？ 请根据你自己的理解，用英语写一篇短文」；套上模板 →「我是来自阿里云的Qwen，一个AI助手……」。
 细节见 [docs/android.md](docs/android.md) 的 0.1 节。
+现在模板、预切分正则、RMSNorm eps **全部从 GGUF 元数据读**（`tokenizer.chat_template` /
+`tokenizer.ggml.pre` / `<arch>.attention.layer_norm_rms_epsilon`），不再写死成 Qwen 的样子。
+
+### 支持矩阵（dev.50 实测，不是"理论上支持"）
+
+同一个引擎、同一份二进制，用各模型自己的 tokenizer 编码同一段文本量困惑度：
+
+| 模型 | 架构 | 转换 | 质量（simple 段 PPL ↓） | 结论 |
+|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | `qwen2` | ✅ | **11.90**（技术英文 90.32） | 可用，真机答对 |
+| Llama-3.2-1B-Instruct（bartowski / unsloth） | `llama` | ✅ | 51.12（技术英文 540.78） | 能跑通，**质量未达标**，App 会提示 |
+| Qwen3-0.6B | `qwen3` | ⛔ 转换即失败 | — | 需要 QK-RMSNorm，未实现 |
+| Gemma-2 / Phi-3 / DeepSeek / GLM-4 / ChatGLM / InternLM2 / Baichuan | — | ⛔ 转换即失败 | — | 架构未适配，转换阶段给出中文原因 |
+
+判定"会不会说梦话"用一条命令（阈值 20/40 来自上表的实测值，不是拍的）：
+
+```bash
+python scripts/verify_model.py MODEL.omniex TOKENIZER.json
+# simple  tokens=31  perplexity=11.90  PASS 输出正常
+# 结论：PASS（simple 段 11.90）—— 输出正常
+```
+
+`PPL ≤ 20` PASS、`20 < PPL ≤ 40` WARN、`> 40` FAIL。llama 那一行就是 FAIL —— 我们没把
+"能跑" 写成 "能用"，原因与排查记录见 [CHANGELOG dev.50](CHANGELOG.md)。
+顺带修掉的一个真实 bug：`converter/gguf_import.py` 的 Q6_K 反量化丢了 6 位中的 2 位，
+解出来的元素 27% 是 0（发现方式是拿同一模型的 Q4_0 与 Q8_0 两份 GGUF 逐行取余弦，
+只有 Q6_K 的 `token_embd` 是 0.0397，修好后 0.99982）。
 
 实测（本机 8 vCPU，Q4_K，251.6 MB GGUF → 219 张量）：
 

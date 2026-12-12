@@ -1018,18 +1018,26 @@ void rope_apply(float* q, float* k, int64_t n_head, int64_t n_kv_head,
     // 但整句输出会退化成乱码 —— 而 C++ 与 numpy 参考实现同时错，parity 测试照样通过。
     // 教训：parity 只能证明"两边一致"，不能证明"语义正确"；真实文本输出必须单独验。
     const int64_t half = head_dim / 2;
+    // 诊断开关（OMNI_SWEEP）：只在排查"某族模型输出异常"时用，默认关闭；关着时走同一条原路径。
+    //   1 = 交错配对（GPT-J 风格）   7 = 完全不施加 RoPE
+    static const int g_mode = []() {
+        const char* s = std::getenv("OMNI_SWEEP");
+        return s ? std::atoi(s) : 0;
+    }();
+    if (g_mode == 7) return;
     for (int64_t h = 0; h < n_head; ++h) {
         float* v = q + h * head_dim;
         for (int64_t i = 0; i < half; ++i) {
             const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
             const float ang = static_cast<float>(pos) * freq;
             const float c = std::cos(ang), s = std::sin(ang);
-            const float x0 = v[i], x1 = v[i + half];
-            v[i]        = x0 * c - x1 * s;
-            v[i + half] = x0 * s + x1 * c;
+            const int64_t a0 = (g_mode == 1) ? (2 * i) : i;
+            const int64_t a1 = (g_mode == 1) ? (2 * i + 1) : (i + half);
+            const float x0 = v[a0], x1 = v[a1];
+            v[a0] = x0 * c - x1 * s;
+            v[a1] = x0 * s + x1 * c;
         }
-    }
-    for (int64_t h = 0; h < n_kv_head; ++h) {
+    }    for (int64_t h = 0; h < n_kv_head; ++h) {
         float* v = k + h * head_dim;
         for (int64_t i = 0; i < half; ++i) {
             const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));

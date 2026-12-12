@@ -61,7 +61,14 @@ TESTS = ["test_ops", "test_hybrid", "test_kernel_correctness", "test_exp_accurac
 
 # 工具：omni_cli 不是"测试"，但它是跨语言 parity（scripts/ci_parity.py）要用的二进制，
 # 顺手在这里编出来，免得 parity 闸门去用几小时前别人编的旧 exe。
-TOOLS = ["omni_cli"]
+#
+# omni_convert 同理，而且更危险：它是"用户手里那个转换器"。以前不在名单里，
+# 于是 build/omni_convert.exe 一直是几天前的旧二进制 —— 验证架构门禁时被它骗过一次
+# （源码改了、输出"转换成功"，因为跑的根本不是新代码）。
+#
+# eval_ppl 是"质量闸门"用的：困惑度表是判断量化/结构改动有没有让模型变笨的依据。
+# 它必须跟着源码一起更新，否则量出来的数字是另一个版本的答案。
+TOOLS = ["omni_cli", "omni_convert", "eval_ppl"]
 
 # bench 类：默认**不进** TESTS，走 --bench 独立入口。
 # 为什么分开（不是懒）：

@@ -59,6 +59,21 @@ struct GgufInfo {
     int bos_id = -1;
     int eos_id = -1;
     int pad_id = -1;
+
+    // ---- 通用性所需的三个字段（不写进 .omniex 就会"换个模型就说梦话"）----
+    //
+    // 1) rms_eps：不同家族取值不同（qwen2 = 1e-6、llama-2/3 = 1e-5、gemma = 1e-6）。
+    //    引擎以前把它写死成 1e-6f，等于只对 qwen 系成立。
+    // 2) tokenizer_pre：llama.cpp 的"预切分方言"标识（qwen2 / llama3 / gpt2 / ...）。
+    //    不同方言的切分正则不同，比如 llama3 把数字切成最多 3 位一组、
+    //    qwen2 是单个数字一组。用错正则 → token id 与训练时不一致 → 输出跑偏。
+    // 3) chat_template：GGUF 里带着的 Jinja 原文，是"这个模型到底怎么对话"的权威答案。
+    //    按家族写死模板，换个版本就说不对话（Qwen3 还要处理 thinking）。
+    float rms_eps = 1e-6f;
+    std::string tokenizer_pre;
+    std::string chat_template;
+    // qwen3 每层多出 attn_q_norm / attn_k_norm（QK-RMSNorm），引擎必须真的应用它
+    bool has_qk_norm = false;
 };
 
 struct ConvertResult {
@@ -97,6 +112,12 @@ bool convert_gguf(const char* gguf_path, const char* omniex_path,
 
 // 引擎在 .omniex 里会找的全部张量名（用于转换后自检）。
 void expected_tensor_names(int n_layer, std::string* out_names);
+
+// 引擎能不能**算对**这个架构。不支持时 why 里是给人看的原因。
+//
+// 与"缺少张量"的自检是两件事：gemma 的张量名能凑齐，但数学不同；
+// 靠名字检查拦不住，只能靠白名单。
+bool arch_supported(const GgufInfo& info, std::string* why);
 
 // GGUF 张量名 -> 引擎张量名。导出给测试用。
 std::string map_tensor_name(const std::string& gguf_name);

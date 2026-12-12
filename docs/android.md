@@ -76,6 +76,83 @@ python tools/qwen_bpe.py --tokenizer tokenizer.json --cli build/omni_cli.exe \
 结论：重编码成 Q4_0 等于量化两次，比 Q8_0 差 **13.7%**。App 里那个勾选框默认就是 Q8_0；
 手机内存吃紧（比如 3 GB 机型跑 1.5B）时再手动取消勾选换 Q4_0。
 
+## 0.3 为什么换个模型就说梦话（dev.50）
+
+「只对 Qwen2.5-0.5B 适配得最好，别的模型/版本会胡说」——这个现象有**四个独立来源**，
+每一个都单独能让输出变成废话，而且都不报错、不崩、看着像在正常工作。dev.50 逐个处理：
+
+| # | 来源 | 旧做法 | 现在 |
+|---|---|---|---|
+| 1 | 对话格式 | 写死 ChatML | 从 `tokenizer.chat_template` 识别方言：ChatML / Llama-3 / Mistral `[INST]` / 纯续写 |
+| 2 | 预切分正则 | 写死 qwen2 的 `\p{N}` | 从 `tokenizer.ggml.pre` 取键：`qwen2` / `llama-bpe` / `gpt2` / `deepseek-llm` |
+| 3 | RMSNorm eps | 写死 1e-6 | 从 `<arch>.attention.layer_norm_rms_epsilon` 取（qwen2 = 1e-6，llama = 1e-5） |
+| 4 | 架构支持 | 不检查 | 白名单：`qwen2`/`llama` 放行；其余在**转换阶段**失败并给中文原因 |
+
+第 2 条最容易漏：Llama-3.x 的 GGUF 里写的是 `llama-bpe`，不是 `llama3`。早期只登记了
+`llama3` 这个别名，结果 `supportsPre("llama-bpe") == false` → 所有 Llama-3 被判"不支持"。
+现在两个键都指向同一条正则（与 `tokenizer.json` 的 `pre_tokenizer` 逐字符相同）。
+
+第 4 条的理由是具体的，不是保守：
+
+| 架构 | 为什么拒绝 | 消息 |
+|---|---|---|
+| `qwen3` | 每层 q/k 有 QK-RMSNorm，引擎没实现 | 架构不支持（qwen3）：需要 QK-RMSNorm，未实现 |
+| `gemma*` | GeLU-approx + 权重加一 + 双 norm，结构不同 | 架构不支持（gemma2）：结构未适配 |
+| `phi*` / `deepseek*` / `glm4` / `chatglm` / `internlm2` / `baichuan` | 结构、偏置、MLA/MoE 差异 | 架构不支持（…）：结构未适配 |
+
+### 0.3.1 实测矩阵（同一份引擎二进制）
+
+用各模型自己的 tokenizer 编码同一段文本，量困惑度（越低越好）：
+
+| 模型 | 量化 | simple（32 token 高频词） | prose（63 token 技术英文） | 结论 |
+|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | Q4_0（零损失搬运） | **11.90** | **90.32** | 可用 |
+| Llama-3.2-1B-Instruct（bartowski） | Q4_0 | 51.12 | 540.78 | 能跑通，**质量未达标** |
+| Llama-3.2-1B-Instruct（unsloth） | Q4_0 | 同量级（同结构、同 rope 表） | — | 同上（排除"某一份文件坏了"） |
+
+Llama 这一项**没有归因给引擎算术**：用一份不复用引擎代码的 numpy 参考实现
+（`real/others/ref_gen.py`）在同一段 24 token 上量到 `528.6282` vs 引擎 `530.2968`，
+只差 0.3%；同一个参考实现在 Qwen 上给出正确的 `ĠParis`。也就是说两边算的是同一件事，
+差值不来自实现。变体扫描（交错 RoPE、eps、attn scale、gate/up 互换、去掉 RoPE、
+`rope_freqs` 缩放）也都没能把 51 拉回 20 以内，明细见 CHANGELOG dev.50 §3。
+
+**因此 App 的处理是**：llama 架构可以转换、可以运行，但加载后日志/info 里给出明确提示，
+并且用 `scripts/verify_model.py` 就能把它判成 FAIL。不写成"已支持"。
+
+### 0.3.2 一条命令判定"这个模型会不会说梦话"
+
+```bash
+python scripts/verify_model.py MODEL.omniex TOKENIZER.json
+```
+
+它用模型自己的 tokenizer 编码内置文本 → 调 `eval_ppl` → 按实测阈值给结论：
+`PPL ≤ 20` PASS、`20 < PPL ≤ 40` WARN、`> 40` FAIL。阈值不是拍的（11.90 PASS / 51.12 FAIL）。
+
+**不要用 `omni_cli run "文本"` 做评测**：CLI 内嵌编码器没有 merges（BPE 合并表不在
+`.omniex` 里），会把文本切成"每字节一个 token"（一个 25 token 的对话模板会被切成 128 个）。
+它生成的文本没有参考价值，排查时正是这里把人带偏过。评测走 id 路径：
+`eval_ppl.exe MODEL.omniex 4 <id,id,...>`。
+
+### 0.3.3 顺手修掉的一个真实数据 bug：Q6_K 反量化丢了 2 位
+
+`converter/gguf_import.py` 的 Q6_K 只用了低 4 位 + `qh` 的低 2 位，把 `qh` 的高 2 位和
+`ql` 的高半字节整块丢了，还把 8 个元素挤在一个 scale 上 —— 解出来 **27% 的元素是 0**。
+`token_embd` 是 Q6_K 的模型（Llama-3.2 全系）直接受害。
+
+发现方式（不需要外部参照）：同一模型的两份 GGUF，`Q4_0`（`token_embd` 为 Q6_K）与
+`Q8_0`（`token_embd` 为 Q8_0），逐行取余弦：
+
+| 张量 | 修复前 | 修复后 |
+|---|---|---|
+| `blk.0.attn_q.weight`（Q4_0 vs Q8_0） | 0.99611 | 0.99611 |
+| `output_norm.weight`（F32） | 1.00000 | 1.00000 |
+| `token_embd.weight` 行 791（Q6_K vs Q8_0） | **0.03971** | **0.99982** |
+
+原来的自检用"`y/d` 必须是整数"验 Q6_K，全过 —— 因为被丢掉的位解出来是 0，而 0 是整数。
+`scripts/verify_model.py` 的文件头把这条教训写死了：这种自检抓不到"位被丢弃"，
+必须拿**同一份权重的另一种量化**当真值交叉比对。C++ 侧（`omni_convert.cpp:deq_q6_k`）
+一直是对的，坏的只有 Python 导入器。
+
 ## 1. 装 APK
 
 ```bash

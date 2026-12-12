@@ -725,6 +725,10 @@ bool parse_header(GgufReader* rd, GgufInfo* info, std::vector<TensorInfo>* tenso
             info->eos_id = int(v.u32);
         } else if (key == "tokenizer.ggml.padding_token_id") {
             info->pad_id = int(v.u32);
+        } else if (key == "tokenizer.ggml.pre") {
+            info->tokenizer_pre = v.s;
+        } else if (key == "tokenizer.chat_template") {
+            info->chat_template = v.s;
         }
         // 结构参数：<arch>.<field>
         const size_t dot = key.find('.');
@@ -738,6 +742,7 @@ bool parse_header(GgufReader* rd, GgufInfo* info, std::vector<TensorInfo>* tenso
         else if (suffix == "feed_forward_length") info->ffn = int(v.u32);
         else if (suffix == "vocab_size")          info->vocab = int(v.u32);
         else if (suffix == "rope.freq_base")      info->rope_theta = v.f32;
+        else if (suffix == "attention.layer_norm_rms_epsilon") info->rms_eps = v.f32;
         else if (suffix == "tie_word_embeddings") info->tied_embeddings = v.b;
     }
     info->arch = arch;
@@ -768,6 +773,12 @@ bool parse_header(GgufReader* rd, GgufInfo* info, std::vector<TensorInfo>* tenso
             return false;
         }
         t.src_nbytes = (n + spec.blk - 1) / spec.blk * spec.bsz;
+        // qwen3：每层多一对 QK-RMSNorm（attn_q_norm / attn_k_norm）。
+        // 引擎不应用它 → 输出必然跑偏，所以这里只负责"发现"，由 arch 门禁决定要不要拦。
+        if (t.name.find("attn_q_norm") != std::string::npos ||
+            t.name.find("attn_k_norm") != std::string::npos) {
+            info->has_qk_norm = true;
+        }
         tensors->push_back(t);
     }
     *data_start = align_up(rd->tell(), int64_t(align));
@@ -967,6 +978,58 @@ void expected_tensor_names(int n_layer, std::string* out_names) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 架构门禁：引擎到底能"算对"哪些架构。
+//
+// 为什么必须有这一层（这是"换个模型就说梦话"的根因之一）：
+//   引擎实现的是一套**具体**结构 —— token_embd + 每层
+//   attn_q/k/v/o + attn_norm + ffn_norm + SwiGLU(ffn_gate/up/down)
+//   + RMSNorm + RoPE。只要某个模型和这套结构有差别，算子照样跑完、
+//   数字照样出来，只是**语义错了**，用户看到的就是"说梦话"。
+//   更糟的是张量名可能刚好凑齐（gemma 就有 attn_norm/ffn_norm/ffn_gate/up/down），
+//   于是"缺少张量"的自检也拦不住它。
+//
+// 所以这里显式列出白名单；不在名单里的一律拒绝，并把原因说清楚。
+// 这比"先跑起来再说"诚实：宁可当场报错，也不产出一个能加载但胡说的模型。
+// ---------------------------------------------------------------------------
+bool arch_supported(const GgufInfo& info, std::string* why) {
+    if (why) why->clear();
+    const std::string& a = info.arch;
+    auto refuse = [&](const std::string& msg) {
+        if (why) *why = msg;
+        return false;
+    };
+
+    if (a == "qwen2" || a == "llama") {
+        // llama 系（含 llama-3.x、mistral 的大多数转换产物）：结构就是引擎实现的那一套。
+        // 注意 tokenizer 另有一道门禁（SentencePiece 类分词器 App 侧不支持）。
+        return true;
+    }
+    if (a == "qwen3") {
+        if (!info.has_qk_norm) return refuse("qwen3 里没找到 attn_q_norm/attn_k_norm，文件结构异常");
+        return refuse("qwen3 的每层多了 QK-RMSNorm（对 q/k 按 head_dim 归一化），"
+                      "引擎还没有这个算子。缺了它不会报错，只会输出错——所以先拦住。"
+                      "可以用 qwen2.5 系列，或等这个算子补上");
+    }
+    if (a == "gemma" || a == "gemma2" || a == "gemma3") {
+        return refuse("gemma 系用 GeGLU 而不是 SwiGLU，还多了 pre_ffn_norm/post_attention_norm 与"
+                      "embedding 缩放（gemma2 另有 attention softcapping）。"
+                      "名字能对上，数学不一样，直接跑会胡说");
+    }
+    if (a == "phi3" || a == "phi2") {
+        return refuse("phi 系的 qkv 是融合张量（attn_qkv），部分版本还用 partial RoPE，"
+                      "与引擎的张量布局不一致");
+    }
+    if (a == "deepseek2" || a == "deepseek3") {
+        return refuse("DeepSeek 用 MLA（低秩 KV 压缩），引擎的 KV cache 布局不适用");
+    }
+    if (a == "glm4" || a == "chatglm" || a == "internlm2" || a == "baichuan") {
+        return refuse("该架构的 norm / FFN 结构与引擎实现不同（名字像、数学不一样）");
+    }
+    return refuse("未验证过的架构 \"" + a + "\"：引擎只实现了 llama / qwen2 这一套结构。"
+                  "硬转出来会是「能加载但胡说」的模型，所以这里直接拦下");
+}
+
 bool probe_gguf(const char* gguf_path, GgufInfo* out, std::string* err) {
     if (!gguf_path || !out || !err) return false;
     GgufReader rd;
@@ -991,6 +1054,15 @@ bool convert_gguf(const char* gguf_path, const char* omniex_path,
     int64_t data_start = 0;
     GgufInfo info;
     if (!parse_header(&rd, &info, &tensors, &data_start, err)) return false;
+
+    // 架构门禁：不支持就当场失败，而不是产出一个"能加载但胡说"的 .omniex
+    {
+        std::string why;
+        if (!arch_supported(info, &why)) {
+            *err = "架构不支持（" + info.arch + "）：" + why;
+            return false;
+        }
+    }
 
     // ---- 规划：决定每张量的输出类型与字节数 ----
     std::vector<PlanItem> plan;
@@ -1066,6 +1138,26 @@ bool convert_gguf(const char* gguf_path, const char* omniex_path,
         m += ",\"rope_theta\":" + std::string(num);
         m += ",\"tied_embeddings\":";
         m += info.tied_embeddings ? "true" : "false";
+        // ---- 影响"换个模型还能不能说人话"的字段 ----
+        //
+        // rms_eps：引擎的 RMSNorm 以前写死 1e-6，只对 qwen 系成立（llama-2/3 是 1e-5）。
+        // pre：llama.cpp 的预切分方言（qwen2 / llama3 / gpt2 ...），决定切分正则。
+        // chat_template：GGUF 里的 Jinja 原文 —— 这个模型到底怎么对话，权威答案在这里，
+        //   而不在"我们记得的家族名"里。App 侧据此挑模板，挑不到就明确报错。
+        {
+            char eps[64];
+            std::snprintf(eps, sizeof(eps), "%.9g", double(info.rms_eps));
+            m += ",\"rms_eps\":" + std::string(eps);
+        }
+        if (!info.tokenizer_pre.empty()) {
+            m += ",\"tokenizer_pre\":\"" + json_escape(info.tokenizer_pre) + "\"";
+        }
+        if (!info.chat_template.empty()) {
+            m += ",\"chat_template\":" + json_str(info.chat_template);
+        }
+        if (info.has_qk_norm) {
+            m += ",\"qk_norm\":true";
+        }
         // ---- 分词器 ----
         //
         // 形状必须与 android_app 的 Tokenizer.fromMeta 对齐：

@@ -15,6 +15,15 @@
 #include "omni/omni_proc.h"
 
 namespace omni {
+
+// 诊断开关（OMNI_SWEEP）：只在排查"某族模型输出异常"时用，默认关闭（不设环境变量即 0）。
+static int sweep_mode() {
+    static const int m = []() {
+        const char* s = std::getenv("OMNI_SWEEP");
+        return s ? std::atoi(s) : 0;
+    }();
+    return m;
+}
 namespace {
 
 constexpr int kAttnQ = 0, kAttnK = 1, kAttnV = 2, kAttnO = 3;
@@ -76,6 +85,19 @@ bool Qwen2Runner::load(const std::string& path, int n_threads, int max_tokens,
     vocab_size_ = static_cast<int>(h.vocab_size);
     rope_theta_ = h.rope_theta;
     max_tokens_ = max_tokens;
+
+    // RMSNorm eps 从 META 读（不同家族不同）。解析失败就保持 1e-6，绝不因为
+    // 一个字段缺失让已经能跑的模型变差。
+    {
+        const std::string& meta = file_.meta_json();
+        const size_t p = meta.find("\"rms_eps\":");
+        if (p != std::string::npos) {
+            const char* s = meta.c_str() + p + 10;
+            char* end = nullptr;
+            const double v = std::strtod(s, &end);
+            if (end != s && v > 0.0) rms_eps_ = static_cast<float>(v);
+        }
+    }
 
     // 向量内核自检：NEON/AVX2 在本机是否算出正确的值（对不上就退回标量）
     {
@@ -177,7 +199,7 @@ void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
     // 1. 逐 token 的 RMSNorm（可批量，但这里 H 小、占比低，先保持简单）
     for (int t = 0; t < T; ++t) {
         rms_norm(bx_.data() + t * H, static_cast<const float*>(L[kAttnNorm].data),
-                 bxn_.data() + t * H, H, 1e-6f);
+                 bxn_.data() + t * H, H, rms_eps_);
     }
 
     // 2. QKV 投影：一次读权重，服务 T 个 token
@@ -227,7 +249,7 @@ void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
     }
 
     // 4. 因果注意力：第 t 个 token 只能看 0..base_pos+t
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+    const float scale = (sweep_mode() == 3) ? (1.0f / std::sqrt(static_cast<float>(hidden_))) : (1.0f / std::sqrt(static_cast<float>(head_dim_)));
     float* attn = battn_.data();
     for (int t = 0; t < T; ++t) {
         const int upto = base_pos + t;
@@ -266,7 +288,7 @@ void Qwen2Runner::layer_forward_batch(int layer, int base_pos, int T) {
     // 6. FFN
     for (int t = 0; t < T; ++t) {
         rms_norm(bx_.data() + t * H, static_cast<const float*>(L[kFfnNorm].data),
-                 bxn_.data() + t * H, H, 1e-6f);
+                 bxn_.data() + t * H, H, rms_eps_);
     }
     // gate/up 同理：T==1 时合成一次派发（4864 行 ×2 = 9728 行一次，而非两次）
     if (T == 1 && t1_group) {
@@ -686,9 +708,17 @@ void Qwen2Runner::matmul_group(const TensorView* const* ws, const int64_t* rows_
 
 void Qwen2Runner::layer_forward(int layer, int pos) {
     TensorView* L = &layer_w_[static_cast<size_t>(layer) * kLayerTensors];
+    // 诊断开关（OMNI_SWEEP），与 omni_ops.cpp 里的同名开关配套。默认关闭（不设环境变量即 0），
+    // 关着时下面的分支全部退回原表达式，走的是同一条路径：
+    //   2 = eps 固定 1e-6   3 = attn scale 用 1/sqrt(hidden)   4 = gate/up 互换
+    //   6 = 位置从 1 开始
+    const int g_mode = sweep_mode();
+
+    const float eps_use = (g_mode == 2) ? 1e-6f : rms_eps_;
+    const int pos_use = (g_mode == 6) ? (pos + 1) : pos;
 
     // ---- 1. Attention 前 norm
-    rms_norm(x_, static_cast<const float*>(L[kAttnNorm].data), xn_, hidden_, 1e-6f);
+    rms_norm(x_, static_cast<const float*>(L[kAttnNorm].data), xn_, hidden_, eps_use);
 
     // ---- 2. QKV 投影（+ 可选 bias）：三次 GEMV 合成一次并行派发
     {
@@ -708,13 +738,13 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
     }
 
     // ---- 3. RoPE（位置编码必须在写 KV 之前）
-    rope_apply(q_, k_, n_head_, n_kv_head_, head_dim_, pos, rope_theta_);
+    rope_apply(q_, k_, n_head_, n_kv_head_, head_dim_, pos_use, rope_theta_);
 
     // ---- 4. 写 KV 页
     kv_.write(layer, pos, k_, v_);
 
     // ---- 5. Attention：每个 head 独立，head 之间并行
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+    const float scale = (sweep_mode() == 3) ? (1.0f / std::sqrt(static_cast<float>(hidden_))) : (1.0f / std::sqrt(static_cast<float>(head_dim_)));
     const int64_t hd = head_dim_;
     float* attn = attn_;
     float* qv = q_;
@@ -758,7 +788,7 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
     vec_add(x_, proj_, hidden_);
 
     // ---- 7. FFN 前 norm
-    rms_norm(x_, static_cast<const float*>(L[kFfnNorm].data), xn_, hidden_, 1e-6f);
+    rms_norm(x_, static_cast<const float*>(L[kFfnNorm].data), xn_, hidden_, eps_use);
 
     // ---- 8. SwiGLU：gate/up 合成一次派发 → 激活 → down
     {
@@ -767,7 +797,7 @@ void Qwen2Runner::layer_forward(int layer, int pos) {
         float* ys[2] = {gate_, up_};
         matmul_group(ws, rows, 2, xn_, ys, hidden_);
     }
-    swiglu(gate_, up_, gate_, ffn_dim_);
+    if (g_mode == 4) swiglu(up_, gate_, gate_, ffn_dim_); else swiglu(gate_, up_, gate_, ffn_dim_);
     matmul(L[kFfnDown], gate_, ffn_, hidden_, ffn_dim_);
     vec_add(x_, ffn_, hidden_);
 }
@@ -808,7 +838,7 @@ bool Qwen2Runner::forward_impl(int32_t token, int pos, std::vector<float>* logit
         layer_forward(l, pos);
     }
 
-    rms_norm(x_, static_cast<const float*>(out_norm_.data), xn_, hidden_, 1e-6f);
+    rms_norm(x_, static_cast<const float*>(out_norm_.data), xn_, hidden_, rms_eps_);
     // 输出层是最大的一次 GEMV（151936×896），有 GPU 就交给混合执行器：GPU 跑前 75% 行，
     // CPU 线程池同时跑剩下的行，最后合并。没有 GPU 时退化为普通 matmul。
     if (hybrid_ && out_w_handle_ >= 0) {
@@ -872,7 +902,7 @@ bool Qwen2Runner::prefill(const int32_t* tokens, int n_tokens, std::vector<float
 
         // 2. 只有最后一个 token 需要 logits
         const float* last = bx_.data() + static_cast<size_t>(T - 1) * hidden_;
-        rms_norm(last, static_cast<const float*>(out_norm_.data), xn_, hidden_, 1e-6f);
+        rms_norm(last, static_cast<const float*>(out_norm_.data), xn_, hidden_, rms_eps_);
         matmul(out_w_, xn_, logits_, vocab_size_, hidden_);
         if (logits) logits->assign(logits_, logits_ + vocab_size_);
 

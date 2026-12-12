@@ -2,6 +2,120 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.50] - 2026-12-12
+
+### 主题：换一个模型就"说梦话"——把这件事查到底，能跑的跑对，跑不对的明说
+
+dev.49 只保证了 Qwen2.5-0.5B 答得对。这一版回答的是"**别的模型/别的版本呢**"。
+结论分三层：找到 1 个真实的数据 bug（K 系列反量化），补齐 4 处"每个模型都不一样、
+但以前写死成 Qwen 的样子"的地方，以及把 1 个**尚未定位**的质量问题如实写进支持矩阵，
+而不是假装它能用。
+
+#### 1. Fixed — `converter/gguf_import.py` 的 Q6_K 反量化丢了 6 位中的 2 位
+
+Q6_K 每个元素 6 位：低 4 位在 `ql`，高 2 位在 `qh`。旧实现把 `qh` 的**高 2 位**
+（`>>4`、`>>6`）和 `ql` 的**高半字节**整块丢掉，还把 8 个元素塞进一个 scale。
+结果：解出来的元素有 **27% 直接是 0**，其余偏小 —— 表现就是"模型能加载、能跑、
+但答非所问"。`token_embd` 恰好是 Q6_K 的模型（Llama-3.2 全系）首当其冲。
+
+发现方式（可复现，不依赖任何外部实现）：同一模型下两份 GGUF——`Q4_0`（`token_embd`
+是 Q6_K）与 `Q8_0`（`token_embd` 是 Q8_0）——按行取余弦：
+
+| 张量 | 修复前 cos | 修复后 cos | 说明 |
+|---|---|---|---|
+| `blk.0.attn_q.weight`（Q4_0 vs Q8_0） | 0.99611 | 0.99611 | 正常量化差异 |
+| `blk.5.ffn_up.weight`（Q4_0 vs Q8_0） | 0.99647 | 0.99647 | 正常量化差异 |
+| `output_norm.weight`（F32） | 1.00000 | 1.00000 | 逐位相同 |
+| `token_embd.weight` 行 791（Q6_K vs Q8_0） | **0.03971** | **0.99982** | ← 唯一的异常点 |
+
+修复后 `rel_err = 1.9%`（正好是 Q6_K 的量化误差量级），行 RMS 0.01650 vs 0.01650 完全一致。
+
+**为什么原来的自检没抓到**：当时用"整数网格"判据（`y/d` 必须落在整数上）验 Q6_K，
+确实全部通过 —— 因为**被丢掉的那部分解出来是 0，而 0 是整数**。这个教训已经写进
+`scripts/verify_model.py` 的注释：`y/d ∈ ℤ` 只能证明 scale 与位域没串，不能证明
+"位没被丢"。要验这一类错误，必须拿**同一份权重的另一种量化**当真值。
+
+#### 2. Fixed — 四处"每个模型都不一样"被写死成了 Qwen 的样子
+
+| 项目 | 写死的东西 | 现在的来源 |
+|---|---|---|
+| 对话格式 | `<\|im_start\|>` ChatML | GGUF 的 `tokenizer.chat_template`（Jinja 模板标记识别）→ ChatML / Llama-3 / Mistral / 纯续写 四种方言 |
+| 预切分正则 | `\p{N}`（qwen2 方言） | GGUF 的 `tokenizer.ggml.pre` → `qwen2` / `llama-bpe` / `gpt2` / `deepseek-llm` |
+| RMSNorm eps | 1e-6 | GGUF 的 `<arch>.attention.layer_norm_rms_epsilon`（qwen2 = 1e-6，llama = 1e-5） |
+| 支持范围 | 不检查，什么都转 | 架构白名单：`qwen2`、`llama` 放行；`qwen3`（需要 QK-RMSNorm，未实现）、`gemma*`、`phi*`、`deepseek*`、`glm4/chatglm/internlm2/baichuan` 与未知架构**在转换阶段就失败**并给出中文原因 |
+
+预切分正则不是小事：同一句话在 `qwen2` 与 `llama-bpe` 下切出的 token id 不同，
+id 错了模型就在"看不懂的序列"上续写。`llama-bpe` 这一项尤其容易漏 —— GGUF 里
+写的是 `llama-bpe`，而早期只登记了别名 `llama3`，于是所有 Llama-3 都被判成"不支持"。
+
+#### 3. 实测矩阵（同一台机器、同一份引擎二进制、可复现）
+
+评测文本两段，都用各模型自己的 tokenizer 编码：
+`simple`（32 token，全是高频词）、`prose`（63 token，技术英文）。
+
+| 模型 | 量化 | simple PPL ↓ | prose PPL ↓ | 结论 |
+|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | Q4_0（官方，零损失搬运） | **11.90** | **90.32** | 可用（真机「你是谁」答对） |
+| Llama-3.2-1B-Instruct（bartowski） | Q4_0 | 51.12 | 540.78 | 能跑通，**质量未达标** |
+| Llama-3.2-1B-Instruct（unsloth） | Q4_0 | 51 量级（同结构、同 rope 表） | — | 同上，排除"某一份文件坏了" |
+
+**我们没有把这件事归因于引擎算术**：用一份不复用引擎任何代码的 numpy 参考实现
+（`real/others/ref_gen.py`，逐张量反量化 + 自己写 RMSNorm/RoPE/GQA/SwiGLU），
+在同一段 24 token 上得到
+
+```
+引擎   eval_ppl : mean CE = 6.270285 nats   perplexity = 528.6282
+numpy  参考实现 : mean CE = 6.273437 nats   perplexity = 530.2968     （相差 0.3%）
+```
+
+同一个参考实现在 Qwen2.5-0.5B 上给出 `ĠParis`（logit 17.38）、在 Llama-3.2 上给出
+同样的"偏平"分布 —— 说明两边算的是同一件事，差值不来自引擎。
+
+为了排除"结构里漏了一步"，用 `OMNI_SWEEP` 逐项扫过这些变体（同一段 31 token）：
+
+| 变体 | PPL | 判断 |
+|---|---|---|
+| 基线 | 51.12 | — |
+| RoPE 交错配对（GPT-J 风格） | 120.36 | 说明 rotate_half 是对的 |
+| eps 固定 1e-6 | 51.66 | eps 不是原因 |
+| attention scale 改 `1/sqrt(hidden)` | 5287.31 | 说明 `1/sqrt(head_dim)` 是对的 |
+| FFN gate/up 互换 | 53658.83 | 说明 SwiGLU 顺序是对的 |
+| 完全不施加 RoPE | 73.00 | 说明 RoPE 生效且在正确位置 |
+| `rope_freqs` 表按 HF llama3 公式做 `freq/32` 等缩放 | 与基线同值 | 短上下文（<200 token）下这项本来就没有可测影响 |
+
+结论写清楚：**llama 架构能跑通、能生成、不崩，但输出质量低于我们的门槛，原因尚未定位。**
+所以 App 对 llama 架构给出明确提示，`scripts/verify_model.py` 会把它判成 `FAIL`。
+这条不改写成"已支持"，等定位出来再说。
+
+#### 4. 新增 — `scripts/verify_model.py`：一条命令判定"这个模型会不会说梦话"
+
+```bash
+python scripts/verify_model.py MODEL.omniex TOKENIZER.json
+```
+
+它用模型自己的 tokenizer 编码内置文本、调 `eval_ppl` 量困惑度，按实测阈值给结论：
+`PPL ≤ 20` PASS、`20 < PPL ≤ 40` WARN、`> 40` FAIL（并打印"这个模型会答非所问"）。
+阈值不是拍的：Qwen2.5-0.5B 实测 11.90（PASS）、Llama-3.2-1B 实测 51.12（FAIL）。
+
+#### 5. Docs — `omni_cli run "文本"` 的文本编码是**字节级**的，评测别用它
+
+CLI 内嵌的编码器没有 merges（BPE 合并表不在 `.omniex` 里），所以
+`omni_cli run MODEL "<|begin_of_text|>...<|start_header_id|>assistant"` 会被切成
+**128 个 token**，而正确切分只有 25 个左右。用它生成的文本没有任何参考价值
+（这正是排查过程中把人带偏的地方）。评测一律走 id 路径：
+
+```bash
+omni_cli logits MODEL.omniex <id> <id> ...
+build/ci_cpp/eval_ppl.exe MODEL.omniex 4 <id,id,...>
+```
+
+#### 6. 本次验证记录
+
+- `scripts/ci_cpp.py --jobs 8`：6/6 套件、`[OK] 93 / [FAIL] 0 / [SKIP] 0`
+- `ci_parity.py`：C++ 与 numpy 在真实 Qwen 权重上 `max|diff| = 4.4e-05`，top-5 一致
+- Qwen2.5-0.5B 回归：「你是谁」→「我是来自阿里云的Qwen，一个AI助手……」；「mmap 是什么」→「Mmap是Linux系统中的一种内存映像技术……」
+- GGUF 词表与 tokenizer.json **128256 条逐条比对，0 处不一致**（排除"词表错位"）
+
 ## [0.11.0-dev.49] - 2026-12-12
 
 ### Fixed — 手机端"答非所问"，以及"重编码把模型变笨"

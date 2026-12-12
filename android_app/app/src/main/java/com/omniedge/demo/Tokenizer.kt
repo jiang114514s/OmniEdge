@@ -18,6 +18,8 @@ class Tokenizer private constructor(
     private val idToToken: Array<String?>,
     private val mergeRank: HashMap<String, Int>,
     private val specialToId: HashMap<String, Int>,
+    /** 预切分方言（qwen2 / llama3 / gpt2 / deepseek-llm），决定 [splitter] 用哪条正则 */
+    private val pre: String,
 ) {
 
     /** byte -> unicode 字符（GPT-2 约定：可打印字节保持原样，其余映射到 256+n） */
@@ -34,10 +36,19 @@ class Tokenizer private constructor(
         }
     }
 
-    /** 与 GPT-2 原文一致的预分词正则（Kotlin 里用 Java 正则语法） */
-    private val splitter = Regex(
-        "'(?:[sdmt]|ll|ve|re)| ?[\\p{L}]+| ?[\\p{N}]+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
-    )
+    /**
+     * 预切分正则：**必须按模型的方言选**，不能用一套打天下。
+     *
+     * 这里的差别不是"风格问题"，而是会改变 token id：
+     *   gpt2   ` ?\p{N}+`     —— "123" 是**一个**片段
+     *   qwen2  `\p{N}`        —— "1"、"2"、"3" 各自成片段
+     *   llama3 `\p{N}{1,3}`   —— 每三位一组
+     * 片段不同 → BPE 合并起点不同 → id 与训练时不一致 → 输出跑偏（还不报错）。
+     *
+     * 第一版写死的是 gpt2 那一条，对 Qwen2.5-0.5B 恰好影响很小（短 prompt 里数字少），
+     * 于是"看起来能用"；换个模型、或者 prompt 里带数字就会原形毕露。
+     */
+    private val splitter: Regex = Regex(preRegex(pre))
 
     fun encode(text: String, addBos: Boolean = false): IntArray {
         val out = ArrayList<Int>(text.length / 2 + 8)
@@ -126,7 +137,37 @@ class Tokenizer private constructor(
 
     fun size(): Int = idToToken.size
 
+    /** 词表里有没有这个 token（整体、不被切开）。对话模板要用它确认控制符是单 token。 */
+    fun has(token: String): Boolean = specialToId.containsKey(token) || tokenToId.containsKey(token)
+
     companion object {
+        /**
+         * llama.cpp 的预切分方言 -> 正则。这些字符串来自各家族 HF tokenizer.json 的
+         * pre_tokenizer（Java/Kotlin 正则语法与之兼容：\p{L}、\p{N}、(?!\S) 都支持）。
+         */
+        private val PRE_REGEX = mapOf(
+            "qwen2" to "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+            "llama3" to "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+            // Llama-3.x 的 GGUF 里 tokenizer.ggml.pre 写的是 "llama-bpe"，不是 "llama3"。
+            // 这一条必须与 llama3 完全相同，否则 supportsPre() 会把所有 Llama-3 判成不支持。
+            "llama-bpe" to "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+            "gpt2" to "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",
+            "deepseek-llm" to "[\\r\\n]|\\s?[A-Za-z]+|\\s?[0-9]+|\\s?[^\\sA-Za-z0-9]+",
+        )
+
+        fun supportedPre(): List<String> = PRE_REGEX.keys.toList()
+
+        /** 方言名是否已实现。空串（老产物没这个字段）按 qwen2 处理 —— 那是我们最早的默认。 */
+        fun supportsPre(pre: String): Boolean = pre.isEmpty() || PRE_REGEX.containsKey(pre)
+
+        fun preRegex(pre: String): String =
+            PRE_REGEX[pre] ?: PRE_REGEX.getValue("qwen2")
+
+        private fun preOf(root: JSONObject): String {
+            val p = root.optString("tokenizer_pre", "")
+            return if (PRE_REGEX.containsKey(p)) p else "qwen2"
+        }
+
         /** 从 .omniex 的 META JSON 构建。META 里我们内嵌了完整的 tokenizer.json。 */
         fun fromMeta(metaJson: String): Tokenizer? {
             return try {
@@ -168,7 +209,7 @@ class Tokenizer private constructor(
                         specialToId[o.getString("content")] = o.getInt("id")
                     }
                 }
-                Tokenizer(tokenToId, idToToken, mergeRank, specialToId)
+                Tokenizer(tokenToId, idToToken, mergeRank, specialToId, preOf(root))
             } catch (t: Throwable) {
                 android.util.Log.w("Omni", "tokenizer 解析失败，退化为逐字节模式", t)
                 null
@@ -185,7 +226,7 @@ class Tokenizer private constructor(
                 tokenToId[s] = id
                 if (idToToken[id] == null) idToToken[id] = s
             }
-            return Tokenizer(tokenToId, idToToken, HashMap(), HashMap())
+            return Tokenizer(tokenToId, idToToken, HashMap(), HashMap(), "qwen2")
         }
     }
 }

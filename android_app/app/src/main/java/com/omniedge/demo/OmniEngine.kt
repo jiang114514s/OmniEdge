@@ -40,6 +40,12 @@ class OmniEngine(private val modelPath: String) {
     private val busy = AtomicBoolean(false)
     private var tokenizer: Tokenizer? = null
     private var loadInfo: String = ""
+    /** META 解读结果：架构、分词方言、对话模板、eps —— 决定"这个模型到底能不能正确跑" */
+    var meta: ModelMeta? = null
+        private set
+    /** 对话模板。加载后一定有值（认不出就是 PLAIN 续写模式，并带说明）。 */
+    var chatSpec: ChatTemplate.Spec? = null
+        private set
 
     val isReady: Boolean get() = handle != 0L
 
@@ -66,17 +72,34 @@ class OmniEngine(private val modelPath: String) {
 
         val metaBytes = nativeMeta(handle)
         val metaJson = if (metaBytes == null) "{}" else String(metaBytes, Charsets.UTF_8)
+        val m = ModelMeta.parse(metaJson)
+        meta = m
         tokenizer = Tokenizer.fromMeta(metaJson) ?: Tokenizer.byteLevel(256)
-        loadInfo = nativeInfo(handle) + " tokenizer=" + (tokenizer?.size() ?: 0)
-        if (!hasRealTokenizer) {
-            // 不抛异常（权重本身是好的，BENCH 仍可跑），但要把话说清楚
-            loadInfo += "\n⚠ 分词器缺失：META 里没有 tokenizer.json.model.vocab，" +
-                "已退化成逐字节模式，输出一定是乱码。\n" +
-                "请用这个版本的 App 重新转换 .gguf（旧版转出来的 .omniex 不带词表）。"
+        chatSpec = ChatTemplate.detect(m.chatTemplate) { t -> tokenizer?.has(t) == true }
+        loadInfo = nativeInfo(handle) + " tokenizer=" + (tokenizer?.size() ?: 0) +
+            " arch=" + m.arch + " pre=" + (m.tokenizerPre.ifEmpty { "?" }) +
+            " 模板=" + (chatSpec?.note ?: "-")
+        val why = m.unsupportedReason()
+        if (why != null) {
+            // 不抛异常（权重是好的，BENCH 还能跑），但把话说清楚，由上层决定要不要挡住生成
+            loadInfo += "\n⚠ 这个模型当前无法正确运行：\n" + why
+            Log.w(TAG, "model unsupported: " + why)
+        } else if (!hasRealTokenizer) {
+            loadInfo += "\n⚠ 分词器缺失：已退化成逐字节模式，输出一定是乱码。" +
+                "请用这个版本的 App 重新转换 .gguf。"
             Log.w(TAG, "tokenizer fallback engaged: size=" + tokenizerSize)
         }
         Log.i(TAG, loadInfo)
         return loadInfo
+    }
+
+    /** 能不能正确生成。返回 null 表示可以，否则是原因。 */
+    fun runnableReason(): String? {
+        val m = meta ?: return "META 解析失败"
+        val why = m.unsupportedReason()
+        if (why != null) return why
+        if (!hasRealTokenizer) return "分词器缺失（当前 $tokenizerSize），生成结果一定是乱码"
+        return null
     }
 
     fun generate(prompt: String, params: Params, callback: TokenCallback?): String {
