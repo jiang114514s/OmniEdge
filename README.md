@@ -373,6 +373,10 @@ adb push Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
 
 ### 支持矩阵（dev.50 实测，不是"理论上支持"）
 
+> APK 内置 8 个机型目录（`android_app/app/src/main/assets/catalog.json`，`scripts/gen_catalog.py`
+> 从实测文件生成，见 [docs/model-catalog.md](docs/model-catalog.md)）；App 的「推荐模型」列表里
+> 点一下「复制链接」即可拿到下载地址（modelscope 主镜像 / hf-mirror 备用），浏览器粘贴下载即可。
+
 同一个引擎、同一份二进制，用各模型自己的 tokenizer 编码同一段文本量困惑度：
 
 | 模型 | 架构 | 转换 | 质量（simple 段 PPL ↓） | 结论 |

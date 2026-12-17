@@ -2277,3 +2277,45 @@ python tools/probe_thread_scaling.py   # 需先按上面方式编好 lut3_on.exe
 > 单轮波动（当前 ±4.4%）。**不大于的，一律标 WEAK，不进结论。**
 
 这把"某次测出来是正的"和"确实更快"彻底分开了。
+
+---
+
+## §10 v0.11.0-dev.53：KV 缓存单块连续页池（decode +12.2%）
+
+按上面的实践规则，+12.2% **大于** A-vs-A 单轮波动（±4.4%），可以进结论。
+
+### 改了什么
+
+`KvCache` 从"每页一个 `unique_ptr<Page>`（Page 里 k/v 各一条 vector<float>）"
+改成"**单块连续页池**"：k 和 v 各一条大 `vector<float>`，`table_[layer][page]` 存页 index（-1=未分配）。
+`k_ptr()/v_ptr()` 从 `查 table_ → 取 Page* → pg->k.data() → 加偏移` 变成
+`base + page_index * page_stride + slot * head_dim * n_kv_head`（一次页内偏移 + 一次指针加法）。
+
+改动的动机是 decode 热路径：attention 内层循环每个历史 token 调两次 `k_ptr`/`v_ptr`，
+24 层 × 每层扫 0..pos，ctx=2048 时一轮要取 2×2048 次指针。
+
+### A/B（旧/新程序交替，同一线程数 4）
+
+| 轮次 | 分页 KV（旧） | 连续页池（新） | 提升 |
+|---|---:|---:|---:|
+| 1 | 8.53 | 9.45 | +10.8% |
+| 2 | 8.66 | 9.50 | +9.7% |
+| 3 | 8.40 | 9.80 | +16.7% |
+| 4 | 8.49 | 9.50 | +11.9% |
+| 5 | 8.53 | 9.62 | +12.8% |
+| 6 | 8.66 | 9.64 | +11.3% |
+| **均值** | **8.55** | **9.59** | **+12.2%** |
+
+命令：`OMNI_THREADS=4 omni_cli bench-median C:\omni_build\real\q05_v50.omniex 32 64 5`。
+模型 Qwen2.5-0.5B-Q4_0（`q05_v50.omniex`），旧程序是 `build_ab/omni_cli_ctrl.exe`，新程序是 `build/ci_cpp/omni_cli.exe`。
+机器：8 逻辑核 Xeon Skylake（无 AVX-512）、16 GB 内存。测量时系统负载 16%~62%（别的任务在跑），
+所以取**交替多轮的中位数**，不用单次。
+
+### 同版被否掉的两条
+
+| 尝试 | 实测 | 结论 |
+|---|---|---|
+| Q8_0 lm_head 8 行批量内核（lm_head 占 decode 34.9%） | 8 行批量 111.17 ms vs 逐行 99.30 ms（**0.89×**；AVX2 下 0.84×） | 回退 |
+| GQA 分组 attention（按 KV 头并行，14Q/2KV） | 9.51 vs 9.63 tok/s | 回退。并行度从 14 降到 2 |
+
+这两条记在这里，是因为它们都很"像"该做的优化，但数字不听故事。

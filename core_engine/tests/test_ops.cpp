@@ -127,6 +127,57 @@ int main() {
     check(kv.k_ptr(0, 200) == nullptr && kv.k_ptr(0, 10) != nullptr, "reset 保留前缀页");
     check(kv.k_ptr(1, 10) == nullptr, "未写入的层返回 nullptr（不野指针）");
 
+    // ---- 6.5 连续页池（v0.11.0-dev.53）：单块分配后的语义不变
+    //
+    // 改动的动机是 decode 热路径：k_ptr()/v_ptr() 从"查 table_ 取 Page* 再解引用"
+    // 变成"查 table_ 取页 index 再指针加法"。数值契约必须原样保持，这里逐条守住：
+    //   a) 两个层写同一位置，各自读回自己的值（页池是共享的，若 index 映射写错会串）
+    //   b) reset 后页还回池子、可被重新分配（不是 "slot = -1 就永远丢了"）
+    //   c) pages_allocated()/pages_peak() 口径不变（页池按层共享）
+    {
+        omni::KvCache kv2;
+        kv2.init(2, 2, 8, 512);
+        std::vector<float> ka(16), va(16);
+        for (int p = 0; p < 300; ++p) {
+            for (int i = 0; i < 16; ++i) {
+                ka[static_cast<size_t>(i)] = static_cast<float>(p * 16 + i);
+                va[static_cast<size_t>(i)] = -static_cast<float>(p * 16 + i);
+            }
+            kv2.write(0, p, ka.data(), va.data());
+            // 第 1 层写不同的值：如果页映射串了，这两层会互相覆盖
+            for (int i = 0; i < 16; ++i) {
+                ka[static_cast<size_t>(i)] = 1000000.0f + static_cast<float>(p * 16 + i);
+                va[static_cast<size_t>(i)] = -1000000.0f - static_cast<float>(p * 16 + i);
+            }
+            kv2.write(1, p, ka.data(), va.data());
+        }
+        bool layer0_ok = true, layer1_ok = true;
+        for (int p = 0; p < 300; ++p) {
+            const float* k0 = kv2.k_ptr(0, p);
+            const float* k1 = kv2.k_ptr(1, p);
+            if (!k0 || !k1) { layer0_ok = false; layer1_ok = false; continue; }
+            for (int i = 0; i < 16; ++i) {
+                if (k0[i] != static_cast<float>(p * 16 + i)) layer0_ok = false;
+                if (k1[i] != 1000000.0f + static_cast<float>(p * 16 + i)) layer1_ok = false;
+            }
+        }
+        check(layer0_ok, "连续页池：第 0 层逐值读回");
+        check(layer1_ok, "连续页池：第 1 层逐值读回（与第 0 层不串）");
+
+        const int before = kv2.pages_allocated();
+        const int peak_before = kv2.pages_peak();
+        kv2.reset(0);
+        check(kv2.pages_allocated() == 0, "连续页池：reset(0) 归还全部页");
+        // 再写满一遍，页池应能复用归还的页，峰值不涨
+        for (int p = 0; p < 300; ++p) {
+            for (int i = 0; i < 16; ++i) ka[static_cast<size_t>(i)] = static_cast<float>(p * 16 + i);
+            kv2.write(0, p, ka.data(), ka.data());
+        }
+        check(kv2.pages_peak() <= peak_before,
+              "连续页池：reset 后复用页，峰值不超首轮");
+        check(before > 0, "连续页池：未 reset 前确实分配过页（前置条件自检）");
+    }
+
     // ---- 6.4 向量内核自检（x86=AVX2, ARM=NEON；对不上会自动退回标量）
     {
         std::string detail;

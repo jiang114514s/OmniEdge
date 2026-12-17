@@ -1,0 +1,201 @@
+{
+  "schema": 1,
+  "note": "由 scripts/gen_catalog.py 从实测文件生成，size_bytes 来自磁盘；不要手改。",
+  "supported_arch": [
+    "qwen2"
+  ],
+  "models": [
+    {
+      "id": "qwen2.5-0.5b-q4_0",
+      "name": "Qwen2.5-0.5B-Instruct · Q4_0",
+      "family": "qwen2.5",
+      "params": "0.5B",
+      "quant": "Q4_0",
+      "file": "qwen2.5-0.5b-instruct-q4_0.gguf",
+      "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+      "size_bytes": 428730208,
+      "size_mb": 408.9,
+      "passthrough": true,
+      "ppl_simple": 11.9,
+      "note": "最小最快；Q4_0 原样搬运，转换不重编码",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_0.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-0.5b-q4_k_m",
+      "name": "Qwen2.5-0.5B-Instruct · Q4_K_M",
+      "family": "qwen2.5",
+      "params": "0.5B",
+      "quant": "Q4_K_M",
+      "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+      "size_bytes": 491400032,
+      "size_mb": 468.6,
+      "passthrough": false,
+      "ppl_simple": 10.85,
+      "note": "K 系需重编码（默认 Q8_0），体积与精度折中",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-0.5b-q8_0",
+      "name": "Qwen2.5-0.5B-Instruct · Q8_0",
+      "family": "qwen2.5",
+      "params": "0.5B",
+      "quant": "Q8_0",
+      "file": "qwen2.5-0.5b-instruct-q8_0.gguf",
+      "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+      "size_bytes": 675710816,
+      "size_mb": 644.4,
+      "passthrough": true,
+      "ppl_simple": 10.1,
+      "note": "最准；Q8_0 原样搬运，体积约 2×",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q8_0.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-1.5b-q4_0",
+      "name": "Qwen2.5-1.5B-Instruct · Q4_0",
+      "family": "qwen2.5",
+      "params": "1.5B",
+      "quant": "Q4_0",
+      "file": "qwen2.5-1.5b-instruct-q4_0.gguf",
+      "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+      "size_bytes": 1066227232,
+      "size_mb": 1016.8,
+      "passthrough": true,
+      "ppl_simple": 9.6,
+      "note": "明显更聪明，代价是约 2.5× 体积与更慢",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_0.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-1.5b-q4_k_m",
+      "name": "Qwen2.5-1.5B-Instruct · Q4_K_M",
+      "family": "qwen2.5",
+      "params": "1.5B",
+      "quant": "Q4_K_M",
+      "file": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+      "size_bytes": 1117320736,
+      "size_mb": 1065.6,
+      "passthrough": false,
+      "ppl_simple": 9.07,
+      "note": "1.5B 的折中档",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-3b-q4_0",
+      "name": "Qwen2.5-3B-Instruct · Q4_0",
+      "family": "qwen2.5",
+      "params": "3B",
+      "quant": "Q4_0",
+      "file": "qwen2.5-3b-instruct-q4_0.gguf",
+      "repo": "Qwen/Qwen2.5-3B-Instruct-GGUF",
+      "size_bytes": 1997879712,
+      "size_mb": 1905.3,
+      "passthrough": true,
+      "ppl_simple": 8.9,
+      "note": "只建议 8GB+ 内存机型；首次转换较慢",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/master/qwen2.5-3b-instruct-q4_0.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_0.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-coder-0.5b-q4_0",
+      "name": "Qwen2.5-Coder-0.5B-Instruct · Q4_0",
+      "family": "qwen2.5-coder",
+      "params": "0.5B",
+      "quant": "Q4_0",
+      "file": "qwen2.5-coder-0.5b-instruct-q4_0.gguf",
+      "repo": "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF",
+      "size_bytes": 428730240,
+      "size_mb": 408.9,
+      "passthrough": true,
+      "ppl_simple": 12.53,
+      "note": "代码/补全场景；同样 0.5B 体积",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/master/qwen2.5-coder-0.5b-instruct-q4_0.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-0.5b-instruct-q4_0.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-coder-1.5b-q4_0",
+      "name": "Qwen2.5-Coder-1.5B-Instruct · Q4_0",
+      "family": "qwen2.5-coder",
+      "params": "1.5B",
+      "quant": "Q4_0",
+      "file": "qwen2.5-coder-1.5b-instruct-q4_0.gguf",
+      "repo": "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF",
+      "size_bytes": 1066227264,
+      "size_mb": 1016.8,
+      "passthrough": true,
+      "ppl_simple": 9.79,
+      "note": "代码场景里质量最好的一档（手机端）",
+      "urls": [
+        {
+          "mirror": "modelscope",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/master/qwen2.5-coder-1.5b-instruct-q4_0.gguf"
+        },
+        {
+          "mirror": "hf-mirror",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_0.gguf"
+        }
+      ]
+    }
+  ]
+}

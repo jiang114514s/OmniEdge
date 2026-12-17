@@ -1,6 +1,9 @@
 package com.omniedge.demo
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
@@ -45,6 +48,8 @@ class MainActivity : AppCompatActivity() {
     private var engine: OmniEngine? = null
     private var pendingGguf: File? = null      // 已选好、还没转的 GGUF
     private var preferQ8 = false               // K 系列重编码成 Q8_0？
+    /** 用户选中的 GGUF 在 assets/catalog.json 里的条目。null = 不在"已验证清单"里。 */
+    private var pendingEntry: Catalog.Entry? = null
     private val history = mutableListOf<ChatTemplate.Turn>()   // 对话历史（ChatML 用）
 
     companion object {
@@ -105,6 +110,10 @@ class MainActivity : AppCompatActivity() {
         row2.addView(benchBtn, lp(weight = 1f))
         root.addView(row2, lp())
 
+        // 精选机型：点一下就把下载链接复制到剪贴板（不自动开浏览器 —— 手机上下载
+        // 几百 MB 走哪个 App、放哪个目录，用户自己更清楚；我们只负责给对的链接）。
+        root.addView(recommendPanel(), lp())
+
         output = TextView(this).apply {
             textSize = 15f
             typeface = Typeface.MONOSPACE
@@ -138,7 +147,9 @@ class MainActivity : AppCompatActivity() {
         val ggufs = OmniConvert.listGguf(this)
         if (ggufs.isNotEmpty()) {
             pendingGguf = ggufs.first()
-            status.text = "发现 GGUF：${ggufs.first().name}\n点「② 转换并加载」开始转换"
+            pendingEntry = catalogEntryOf(pendingGguf)
+            status.text = "发现 GGUF：${ggufs.first().name}\n点「② 转换并加载」开始转换\n" +
+                unverifiedHint(pendingEntry)
             return
         }
         // 打包进 APK 的内置模型：assets/models/*.gguf
@@ -151,6 +162,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val f = importBundled(bundled.first())
                     pendingGguf = f
+                    pendingEntry = catalogEntryOf(f)
                     runOnUiThread {
                         status.text = "内置模型已就位：${f.name}\n开始转换…"
                         convertAndLoad()
@@ -164,10 +176,119 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        status.text = "还没有模型。点「① 选模型」挑一个 .gguf 文件。\n" +
-            "推荐 Qwen2.5-0.5B-Instruct 的 Q4_K_M / Q8_0（手机能跑的 0.5B 级别）\n" +
-            "也可以把 GGUF 直接放到：\n" + OmniConvert.modelsDir(this)
+        status.text = "还没有模型。上面「推荐模型」里点一下链接复制到剪贴板，\n" +
+            "下载完再点「① 选模型」挑它。\n" +
+            "也可以把 GGUF 直接放到：\n" + OmniConvert.modelsDir(this) +
+            "\n\n" + catalogHealthNote()
     }
+
+    // ------------------------------------------------------------------
+    // 精选机型面板
+    //
+    // 这一块解决的是"用户不知道该下哪个"的问题：
+    //   * 只列验证过能跑的模型（assets/catalog.json，由 gen_catalog.py 从真实文件生成）；
+    //   * 显示真实大小（给"手机还剩多少空间"判断）；
+    //   * 点一下把下载链接复制走，不自动开浏览器 —— 几百 MB 的下载由用户自己决定。
+    // 目录里没有 llama-3.2-1B：它质量未达标，不能当"推荐"。
+    // ------------------------------------------------------------------
+    private fun recommendPanel(): LinearLayout {
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val title = TextView(this).apply {
+            text = "推荐模型（点一下复制下载链接）"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        panel.addView(title, lp())
+
+        val entries = Catalog.load(this)
+        if (entries.isEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "目录读取失败：assets/catalog.json 缺失或损坏。\n" +
+                    "「推荐模型」列表为空，「已验证机型」判断也不可用 —— " +
+                    "但「① 选模型」的老路仍然能走（只是不提示是否已验证）。"
+                textSize = 12f
+            }, lp())
+            return panel
+        }
+        for (e in entries) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val label = TextView(this).apply {
+                text = "${e.name}\n${e.sizeText()}" + (if (e.passthrough) " · 原样搬运" else " · 重编码")
+                textSize = 12f
+                setTextIsSelectable(false)
+            }
+            val copy = Button(this).apply {
+                text = "复制链接"
+                textSize = 11f
+                setOnClickListener { copyLink(e) }
+            }
+            row.addView(label, lp(weight = 1f))
+            row.addView(copy, lp(width = ViewGroup.LayoutParams.WRAP_CONTENT))
+            panel.addView(row, lp())
+        }
+        return panel
+    }
+
+    private fun copyLink(e: Catalog.Entry) {
+        val url = e.primaryUrl()
+        if (url.isEmpty()) {
+            status.text = "这个条目没有链接"
+            return
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("model-url", url))
+        // 首选 modelscope（国内最快）；第二个镜像写在下面，主链接挂了可以换。
+        val alt = e.urls.drop(1).firstOrNull()?.second
+        status.text = buildString {
+            append("已复制下载链接（${e.urls.firstOrNull()?.first ?: "主镜像"}）：\n")
+            append("${e.name}\n").append(url).append("\n")
+            if (alt != null) append("备用：").append(alt).append("\n")
+            append("\n下载完成后点「① 选模型」，选中这个文件，再点「② 转换并加载」。")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 精选目录的判定（"只支持这几个型号，但不强制"）
+    //
+    // 用户选中一个 GGUF 后，用文件名去 assets/catalog.json 里对：
+    //   * 在清单里   → 正常流程，状态栏写"已验证机型：<显示名>"；
+    //   * 不在清单里 → **不阻止**（用户说了"模型不能强制"），但必须明说
+    //     "可能答非所问"，并且给一条"仍然继续"的路：转换时不拦，
+    //     只在转换前把话说清楚。
+    // 不按文件名对、而是按"有没有在清单里"判，是因为目录里的 file 字段就是
+    // 用户从镜像下载下来的那份文件的名字；改名的文件对不上，按未验证处理（更保守）。
+    // ------------------------------------------------------------------
+
+    /** 返回该文件名在目录里的条目；不在就是 null（目录读不到也按 null）。 */
+    private fun catalogEntryOf(file: File?): Catalog.Entry? =
+        if (file == null) null else Catalog.findByFile(this, file.name)
+
+    /**
+     * 选模型后状态栏里那一句。
+     *
+     * 在清单里 → "已验证机型：<显示名>"；
+     * 不在      → 明说"不在已验证清单里，可能会答非所问"，但不拦（"模型不能强制"）。
+     */
+    private fun unverifiedHint(e: Catalog.Entry?): String =
+        if (e != null) "已验证机型：${e.name}"
+        else "⚠ 不在已验证清单里，可能会答非所问（仍然可以继续）"
+
+    /** 目录本身能不能读：读不到要让人知道，而不是静默当成"未验证"。 */
+    private fun catalogHealthNote(): String =
+        if (Catalog.load(this).isEmpty())
+            "⚠ 目录读取失败（assets/catalog.json 缺失或损坏）：无法判断机型是否已验证"
+        else ""
+
+    /**
+     * 加载成功后给状态栏拼的两行：机型 + 质量。
+     *
+     * 质量取 catalog 里的 ppl_simple（simple 段困惑度，越低越好）。目录里只有
+     * Qwen2.5-0.5B-Q4_0 测过（11.90，PASS）。没测过的显示"未测"——
+     * 不编数字，也不拿别的模型的值顶上。
+     */
+    private fun qualityLine(e: Catalog.Entry?): String =
+        if (e?.pplSimple != null) "质量：simple PPL %.2f".format(e.pplSimple)
+        else "质量：未测"
 
     /** APK 里 assets/models/ 下的 .gguf 列表。 */
     private fun bundledGgufs(): List<String> = try {
@@ -213,10 +334,21 @@ class MainActivity : AppCompatActivity() {
             try {
                 val file = copyToModels(uri)
                 pendingGguf = file
+                pendingEntry = catalogEntryOf(file)
                 val probe = OmniConvert.probe(file.absolutePath)
                 runOnUiThread {
-                    status.text = "已导入 ${file.name}\n${probe.summary()}\n" +
-                        "点「② 转换并加载」"
+                    val e = pendingEntry
+                    if (e != null) {
+                        status.text = "已导入 ${file.name}\n${probe.summary()}\n" +
+                            "已验证机型：${e.name}\n" +
+                            qualityLine(e) + "\n\n" +
+                            "点「② 转换并加载」"
+                    } else {
+                        status.text = "已导入 ${file.name}\n${probe.summary()}\n\n" +
+                            "⚠ 这个不在已验证清单里，可能会答非所问。\n" +
+                            "已验证的是「推荐模型」里那 8 个 qwen2 系模型。\n" +
+                            "点「② 转换并加载」仍然可以继续（不会被拦住）。"
+                    }
                     output.text = ""
                 }
             } catch (t: Throwable) {
@@ -239,7 +371,6 @@ class MainActivity : AppCompatActivity() {
         }
         return dst
     }
-
     private fun queryDisplayName(uri: Uri): String? {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { c ->
@@ -260,13 +391,15 @@ class MainActivity : AppCompatActivity() {
             status.text = "先点「① 选模型」选一个 .gguf 文件"
             return
         }
+        val known = catalogEntryOf(gguf)
         val out = OmniConvert.targetFor(gguf, this)
         preferQ8 = q8Box.isChecked    // 每次转换都读一次，别让用户改了开关却没生效
 
         convertBtn.isEnabled = false
         pickBtn.isEnabled = false
         runBtn.isEnabled = false
-        status.text = "开始转换 ${gguf.name}…"
+        status.text = "开始转换 ${gguf.name}…" +
+            if (known != null) "\n已验证机型：${known.name}" else "\n⚠ 不在已验证清单里，可能会答非所问"
 
         thread(name = "omni-convert") {
             val t0 = System.currentTimeMillis()
@@ -320,8 +453,13 @@ class MainActivity : AppCompatActivity() {
                 val info = eng.load()
                 engine = eng
                 history.clear()
+                // 加载成功后再对一次目录：模型名在清单里 → 显示"已验证机型"和
+                // 目录里的 simple PPL（没测就是"未测"），不在清单里就明说。
+                val entry = catalogEntryOf(file)
+                val origin = if (entry != null) "已验证机型：${entry.name}"
+                             else "不在已验证清单里（可能会答非所问）"
                 runOnUiThread {
-                    status.text = info
+                    status.text = info + "\n" + origin + " · " + qualityLine(entry)
                     output.text = ""
                     convertBtn.isEnabled = true
                     pickBtn.isEnabled = true

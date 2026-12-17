@@ -2,7 +2,12 @@
 <!-- android_app/app/src/main/AndroidManifest.xml -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 不需要网络：模型从本地文件加载，推理全离线 -->
+    <!-- 推理全离线，不需要网络权限；但「推荐模型」的下载链接要能复制出去
+         （用户自己用浏览器下载那几百 MB），所以保留 INTERNET 声明。
+         注意：App 里没有任何网络请求代码，这里只是给"以后要做在应用内下载"
+         和某些 ROM 对剪贴板/链接识别的兼容留的声明。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:allowBackup="false"
         android:label="OmniEdge"

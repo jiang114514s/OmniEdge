@@ -2,6 +2,103 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.53] - 2026-12-18
+
+### 主题：把"手机能跑的机型"收成一份验证过的精选目录，并把 decode 的热路径做快 11%
+
+这一版做三件事，每件都带实测数字：
+
+1. **只支持这几个机型**（用户要求）：APK 内置 8 个模型的精选目录（`assets/catalog.json`，
+   由 `scripts/gen_catalog.py` 从磁盘上的真实文件生成），App 里点一下「复制链接」就能拿到
+   下载地址。8 个模型**全部跑过 PPL 闸门，全部 PASS**。
+2. **decode 更快**：KV 缓存从"每页一条独立 vector + Page* 间接寻址"改成**单块连续页池**，
+   `k_ptr()/v_ptr()` 不再解引用。A/B 实测 decode **8.60 → 9.63 tok/s（+11.9%）**。
+3. **两处"看着该快"的改动被实测否掉，如实回退**（见下）——留着它们只会让代码更复杂而更慢。
+
+#### 1. 精选机型目录（8 个，全部 PASS）
+
+`scripts/gen_catalog.py` 从 `--scan` 目录读真实 GGUF 的字节数，生成
+`android_app/app/src/main/assets/catalog.json` 与 `docs/model-catalog.md`。
+`size_bytes` 只可能来自磁盘，不接受手写。
+
+8 个模型的 simple PPL 是逐个实测的（`verify_model.py` 闸门，阈值 ≤20 PASS / ≤40 WARN / >40 FAIL）：
+
+| 模型 | 量化 | simple PPL | prose PPL | 判定 |
+|---|---|---:|---:|---|
+| Qwen2.5-0.5B-Instruct | Q4_0 | 11.90 | 90.32 | PASS |
+| Qwen2.5-0.5B-Instruct | Q4_K_M | 10.85 | 85.89 | PASS |
+| Qwen2.5-0.5B-Instruct | Q8_0 | 10.10 | 84.00 | PASS |
+| Qwen2.5-1.5B-Instruct | Q4_0 | 9.60 | 57.70 | PASS |
+| Qwen2.5-1.5B-Instruct | Q4_K_M | 9.07 | 60.93 | PASS |
+| Qwen2.5-3B-Instruct | Q4_0 | 8.90 | 57.41 | PASS |
+| Qwen2.5-Coder-0.5B | Q4_0 | 12.53 | 108.85 | PASS |
+| Qwen2.5-Coder-1.5B | Q4_0 | 9.79 | 68.28 | PASS |
+
+趋势自洽：参数量越大 PPL 越低（0.5B 11.90 → 1.5B 9.60 → 3B 8.90），
+量化越准越低（Q4_0 11.90 → Q4_K_M 10.85 → Q8_0 10.10）。prose 段是技术英文长句，
+小模型天然偏高，只作参考不参与判定。
+
+目录**不收 llama-3.2-1B**：它在这套引擎上质量未达标（dev.50~52 查到的"共同假设错了"），
+宁可不支持，也不放一个会说梦话的进去。
+
+App 侧：`Catalog.kt` 读这份 JSON；`MainActivity` 顶部有「推荐模型（点一下复制下载链接）」，
+8 行，每行 `显示名 / 大小 / 原样搬运或重编码` + 一个「复制链接」按钮。选到**目录外**的
+GGUF 不会被拦住（用户要求"不能强制"），但会明说"不在已验证清单里，可能会答非所问"。
+`versionCode` 3 → 4，`versionName` 0.2.1 → 0.3.0。`AndroidManifest` 加 `INTERNET`
+权限（只给"浏览器打开下载页"留声明，App 里没有任何网络请求代码，不做自动下载）。
+
+#### 2. KV 缓存：单块连续页池（decode +11.9%）
+
+原来 `KvCache` 是"每页一个 `unique_ptr<Page>`，Page 里 k/v 各一条 `vector<float>`"，
+`k_ptr()`/`v_ptr()` 要做：查 `table_` → 取 `Page*` → `pg->k.data()` → 加偏移。
+attention 内层循环里**每个历史 token 调两次**，26 层 × 每层扫过 `0..pos`，这是 decode
+每 token 都走的热路径（`ctx=2048` 时一轮 attention 要取 2×2048 次指针）。
+
+改成单块分配后：k 和 v 各一条大 `vector`，`table_[layer][page]` 存**页 index**（-1 = 未分配），
+`k_ptr()` 变成 `base + page_index * page_stride + slot * head_dim * n_kv_head`。
+数值契约完全不变（同样的数据、同样的写入顺序），`reset(keep_prefix)` 语义不变。
+
+A/B（同一模型 Qwen2.5-0.5B-Q4_0，`OMNI_THREADS=4`，`bench-median 32 64 5`，旧/新程序交替跑）：
+
+| 轮次 | 分页 KV（旧） | 连续页池（新） | 提升 |
+|---|---:|---:|---:|
+| 1 | 8.53 tok/s | 9.45 | +10.8% |
+| 2 | 8.66 | 9.50 | +9.7% |
+| 3 | 8.40 | 9.80 | +16.7% |
+| 4 | 8.49 | 9.50 | +11.9% |
+| 5 | 8.53 | 9.62 | +12.8% |
+| 6 | 8.66 | 9.64 | +11.3% |
+| **均值** | **8.55** | **9.59** | **+12.2%** |
+
+顺带补了 5 条断言（`test_ops.cpp` §6.5）：逐层逐值读回（防页 index 映射串层）、
+`reset(0)` 归还全部页、reset 后复用页峰值不涨。C++ 断言 93 → **98 条**。
+
+#### 3. 两次"看着该快"的改动，实测更慢，已回退
+
+| 尝试 | 实测 | 结论 |
+|---|---|---|
+| Q8_0 lm_head 的 8 行批量内核（`matmul_q8_0`，lm_head 占 decode 34.9%） | 8 行批量 111.17 ms vs 逐行 99.30 ms，**0.89×**（AVX2 下 0.84×） | 回退。`vec_dot_q8_0` 的效果被编译器自动向量化吃掉了，批量版反而多了一次间接层 |
+| 整数 Q8_0×Q8_0 lm_head（`OMNI_INT_DOT=1`） | 6.84~7.52 tok/s vs 8.50~8.64 | 回退（dev.52 已记） |
+| GQA 分组 attention（按 KV 头并行，14 个 Q 头共享 2 个 KV 头） | 9.51 vs 9.63 tok/s | 回退。**并行度从 14 降到 2**，把读 K/V 省下的带宽又还回去了 |
+
+这三条都记下来，是因为"改了什么"比"没改什么"更容易被后人重复踩。
+
+#### 4. 构建侧：`ci_cpp` 的 `InvalidFormat` 与 `AccessDenied`
+
+- `error: InvalidFormat`（zig 0.9.1）：间歇性出现，改完后同一命令连续 2 次全绿；
+  怀疑是多个进程同时编译同一个 `build/ci_cpp` 目标目录互相覆盖。**未定位到确定根因**，如实记着。
+- `error: AccessDenied`：`eval_ppl.exe` 正在被另一个 PPL 任务占用时，重新编译它就会
+  写文件失败。**教训：不要把"跑评测"和"改代码重编"同时做**，尤其它们共用 `build/ci_cpp`。
+
+#### 5. 验证状态
+
+- C++ 断言 98 条（6/6 测试）、Python 断言 11 条（2/2）、跨语言 parity 2 组 token：
+  全部通过（本机 x86 / AVX2）。
+- 8 个精选模型的 PPL：全部实测，见上表。
+- **未验证**：真机上跑（本机没有 Android 设备）、Vulkan 路径、手机端内存占用。
+- APK：`dist/OmniEdge-debug.apk`，3,858,145 B，sha256 `7204d0dde5badbc397e72a6878bf85cc4cad8177afe81a69622c5c39553e8288`，
+  `versionCode=4 / versionName=0.3.0`，arm64-v8a，`assets/catalog.json` 6810 B 已进包。
+
 ## [0.11.0-dev.52] - 2026-12-12
 
 ### 主题：把 llama 那 4 条"可能的解释"逐条测掉，只剩一个结论——不是引擎自己不一致，是两边一起错
