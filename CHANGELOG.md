@@ -2,6 +2,87 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.55] - 2026-12-24
+
+### 主题：试了"整数 Q8×Q8 的 lm_head 内核"—— 单内核快 19%，端到端 **0%**，如实回退
+
+dev.53 的 `bench_breakdown` 量过：lm_head（151936×896，Q4_0 档产物里是 Q8_0）
+占 decode 的 **34.9%**。所以这一版想从它身上挖一刀。
+
+#### 做了什么
+
+在 `omni_ops.cpp` 里加一条 `vec_dot_q8_0_q8_0`：把激活（xn_，896 元素）
+**也量化成 Q8_0**（一次/token，28 块，开销可忽略），然后两个 int8 直接做整数点积
+（`vpmovsxbw` + `vpmaddwd` + `vpaddd`），替代原来"int8 权重 × float 激活"的
+`vec_dot_q8_0_avx2`（每个 32 元素块 4× vpmovsxbd + 4× cvtdq2ps + 4× vfmadd）。
+
+#### 数字
+
+| 层级 | 旧（float 激活） | 新（整数 q8×q8） | 提升 |
+|---|---:|---:|---:|
+| 微基准（151936×896，单线程，3 次均值） | 35.49 ms | 28.67 ms | **+19%** |
+| 端到端（真实 0.5B，4 线程，交替 4 轮） | 9.26 / 9.22 / 9.43 / 9.42（均值 9.33） | 9.37 / 9.21 / 9.34 / 9.44（均值 9.34） | **+0.1%（噪声内）** |
+
+#### 为什么端到端没收益 —— 记下来免得下次再试
+
+微基准是**单线程、纯内核**（数据在 L2 里）。端到端下：4 个线程同时抢内存带宽，
+lm_head 的 144 MB 权重本来就不是"算得慢"而是"搬得慢"；而 `run_block_topk`
+每行还要做一次比较+插入（k=5 的插入排序）、每块要归并，这些簿记开销在
+4 线程下占的比重比算术大。**省下的算术被带宽和簿记吃掉了。**
+
+#### 判定与动作
+
+端到端 +0.1% < A-vs-A 单轮波动 ±4.4% → **不合格，已 `git checkout` 回退**，
+`vec_dot_q8_0_q8_0` 未进仓库。`CHANGELOG.md` / `docs/benchmark.md` §11 留这条记录。
+
+#### 这一版没有留下其他改动
+
+`tools/bench_breakdown.cpp` 仍是 untracked（编译不过，不提交）。
+除此之外工作树与 dev.54 一致。
+
+## [0.11.0-dev.54] - 2026-12-24
+
+### 主题：修 GitHub CI 两个长期失败（`docs_audit` 漏 `.kts` + 桩 `jni.h` 缺 `DeleteLocalRef`）
+
+dev.48→dev.53 连续 6 次 GitHub Actions 都是同样两个 job 红（`python`、`jni-hostcheck`），
+本版把它修绿。
+
+#### 1. `python` job：`test_docs_do_not_promise_missing_code` 失败
+
+`python tests/run_all.py` 本地复现：**51/52**，失败项是它。`tools/docs_audit.py`
+报 9 个「文档提到但源码里找不到」的标识符：
+
+| 标识符 | 归因 | 处理 |
+|---|---|---|
+| `versionCode` / `versionName` / `abiFilters` | 真的在 `android_app/app/build.gradle.kts` 里，但 `SRC_EXT` 没 `.kts` | 给 `SRC_EXT` 加 `".kts"`（**真 bug**：扫描器漏了 Gradle Kotlin DSL） |
+| `AndroidManifest` | 文件名（`AndroidManifest.xml`），不是标识符 | `EXEMPT` + 中文理由 |
+| `InvalidFormat` / `AccessDenied` | zig / 操作系统报错字符串 | `EXEMPT` + 中文理由 |
+| `UnsatisfiedLinkError` | JVM 标准异常名（`java.lang.LinkageError` 子类） | `EXEMPT` + 中文理由 |
+| `rope_freqs` | llama 系 GGUF 张量名，本引擎确实未实现（llama 问题未解点之一） | `EXEMPT` + 中文理由 |
+| `matmul_q8_0` | dev.53 试过、实测 0.89× 已回退的内核名，只作回退记录 | `EXEMPT` + 中文理由 |
+
+**没有放宽判定、没删规则**：`--strict` 退出码 0，MISSING 9 → **0**。
+`run_all.py` **52/52**。
+
+#### 2. `jni-hostcheck` job：用桩 `jni.h` 编译 JNI 胶水失败
+
+本地复现（与 CI 同样两条命令）：
+```
+omni_jni.cpp:56:21   error: no member named 'DeleteLocalRef' in 'JNIEnv'
+omni_jni.cpp:451:14  error: no member named 'DeleteLocalRef' in 'JNIEnv'
+```
+根因：`tools/hostcheck/jni.h` 的 `struct JNIEnv` 桩里没有 `DeleteLocalRef`，
+而 `omni_jni.cpp` 用了两处（真实 NDK 里它是标准成员，Android 上编得过）。
+修复：桩头补 `void (JNICALL* DeleteLocalRef)(jobject);`（与官方签名一致），
+**不动 `omni_jni.cpp`**（那是正确用法）。两条编译命令退出码均 0。
+
+#### 3. 验证
+
+- `tests/run_all.py` 52/52；`docs_audit.py` MISSING 0
+- `ci_cpp.py --jobs 4`：6/6 份测试、`[OK] 98 / FAIL 0`、python 11/11、parity 2 组
+- **GitHub Actions 五个 job 全绿**（run `51576638436`：cpp / parity / jni-hostcheck / cli / python 全 success）
+- 502 重试 3 次：GitHub / GitCode 首次探测即 HTTP 200（无真实 502），日志 `C:\omni_build\retry502.log`
+
 ## [0.11.0-dev.53] - 2026-12-18
 
 ### 主题：把"手机能跑的机型"收成一份验证过的精选目录，并把 decode 的热路径做快 11%

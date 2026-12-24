@@ -137,6 +137,8 @@ EXEMPT = {
     "rope_freqs",
     # 已回退的内核名，仅作回退记录出现。
     "matmul_q8_0",
+    # 已回退的内核名（dev.55：整数 Q8×Q8 lm_head，单内核 +19% 但端到端 0%，已回退）。
+    "vec_dot_q8_0_q8_0",
 }
 
 TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
