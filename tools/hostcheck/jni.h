@@ -63,6 +63,9 @@ struct JNIEnv {
     // 类 / 方法
     jclass (JNICALL* GetObjectClass)(jobject);
     jmethodID (JNICALL* GetMethodID)(jclass, const char*, const char*);
+    // 局部引用释放：omni_jni.cpp 里对 FindClass 得到的 jclass 和 jstring 用完就删，
+    // 官方 jni.h 里就是 void DeleteLocalRef(jobject)，Android 上属于正确用法。
+    void (JNICALL* DeleteLocalRef)(jobject);
     // 调用
     void (JNICALL* CallVoidMethod)(jobject, jmethodID, ...);
     jboolean (JNICALL* ExceptionCheck)();

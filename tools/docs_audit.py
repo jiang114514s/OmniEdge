@@ -36,7 +36,9 @@ from typing import Dict, Set, Tuple
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-SRC_EXT = {".cpp", ".h", ".hpp", ".cc", ".c", ".py", ".kt", ".sh", ".ps1"}
+# .kts = Gradle Kotlin DSL：versionCode / versionName / abiFilters 这些 android {} 里的
+# 符号只存在于 android_app/app/build.gradle.kts，以前扫不到是漏了扩展名（真 bug，补上）。
+SRC_EXT = {".cpp", ".h", ".hpp", ".cc", ".c", ".py", ".kt", ".kts", ".sh", ".ps1"}
 DOC_EXT = {".md"}
 
 # 这些目录不参与扫描
@@ -122,6 +124,19 @@ EXEMPT = {
     # ci-gates.md 原则 3 里"或 atomic 计数器"的另一半建议；本项目选了
     # RunStats 计数器这条路，OMNI_STATS 环境变量从未承诺存在。
     "OMNI_STATS",
+    # Android 清单文件名，代码里出现的是路径不是标识符。
+    "AndroidManifest",
+    # 外部工具报错字符串：zig 0.9.1 间歇性 "-DNDEBUG: error: InvalidFormat"。
+    "InvalidFormat",
+    # 外部工具报错字符串：Windows 上 eval_ppl.exe 被占用时的 "error: AccessDenied"。
+    "AccessDenied",
+    # JVM 标准异常名：java.lang.LinkageError 的子类（java.lang.UnsatisfiedLinkError），
+    # 文档在描述"JNI 漏注册会在运行时抛它"，源码里没有这个名字。
+    "UnsatisfiedLinkError",
+    # GGUF 张量名（llama 系），文档里是在说明"未实现/待查"。
+    "rope_freqs",
+    # 已回退的内核名，仅作回退记录出现。
+    "matmul_q8_0",
 }
 
 TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
