@@ -36,9 +36,14 @@ App 侧另一次显示：**TTFT 689 ms / 总 8230 ms / 字数 484 / 历史 2 条
 - **q4_k_m 在 APK 里变成了 Q4_0**：`omni_convert.cpp` 的 `out_dtype = DType::Q4_0`，
   `deq_q4_k` 只用于读源权重。引用数字时要带上"模型名 q4_k_m，推理格式 Q4_0"。
 
+### 机型
+
+用户确认：**骁龙 8 Gen 2（SM8550）**，与 zip 日志里的 OnePlus PKG110 同一款 SoC。
+具体机型型号未给。
+
 ### 未验证
 
-- 手机型号/SoC 用户没说（zip 日志是 OnePlus PKG110 / SM8550，不能默认同一台）
+- 具体机型型号没给（只给了 SoC）
 - 没有 `adb logcat` 原始行，只有贴出来的数字
 - 没做 A/B、没测 prefill 分解、没测 thermal 状态
 
