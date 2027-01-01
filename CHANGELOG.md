@@ -2,6 +2,47 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.60] - 2027-01-01
+
+### 主题：第一份"APK 装到真机上跑出来"的数据
+
+dev.59 把 APK 构建出来了，但当时只能写"未安装、未启动"。现在用户把 dev.59 的 APK
+装到手机上跑出了结果，这是**第一次有"装上去跑出 token"的证据**。
+
+模型 `qwen2.5-0.5b-instruct-q4_k_m`（GGUF，APK 内置转换器转成 `.omniex`）：
+
+```json
+{"ttft_ms": 736.6, "decode_ms": 7328.9, "decode_tokens": 128,
+ "tok_per_sec": 17.47, "pos": 153, "threads": 4, "dispatch": 15657}
+```
+
+App 侧另一次显示：**TTFT 689 ms / 总 8230 ms / 字数 484 / 历史 2 条（prompt 110 字符）**。
+
+| 指标 | 值 |
+|---|---:|
+| TTFT | 689–736.6 ms |
+| decode | **17.47 tok/s**（128 token / 7328.9 ms） |
+| 线程 | 4 |
+| 线程池派发 | 15657 次（pos=153 → 约 102 次/token） |
+| 上下文 | 153 token |
+
+### 要点
+
+- **17.47 tok/s 与 zip 里那组 16.72 / 23.70 同量级**，但口径不同：zip 是纯
+  `omni_cli` 原生二进制 `bench 32 64`（不含加载/采样/UI），这条是 App 内跑的
+  （含 UI 与采样，且模型经过 GGUF 转换）。**不能直接比大小**，只能说量级一致。
+- `dispatch=15657 / pos=153 ≈ 102` 次每 token，与 `24 层 × 4` 投影 + lm_head
+  分块对得上 —— 走的是正常并行路径，没退化成单线程。
+- **q4_k_m 在 APK 里变成了 Q4_0**：`omni_convert.cpp` 的 `out_dtype = DType::Q4_0`，
+  `deq_q4_k` 只用于读源权重。引用数字时要带上"模型名 q4_k_m，推理格式 Q4_0"。
+
+### 未验证
+
+- 手机型号/SoC 用户没说（zip 日志是 OnePlus PKG110 / SM8550，不能默认同一台）
+- 没有 `adb logcat` 原始行，只有贴出来的数字
+- 没做 A/B、没测 prefill 分解、没测 thermal 状态
+
+详见 `docs/benchmark.md` §12。
 ## [0.11.0-dev.59] - 2027-01-01
 
 ### 主题：真正构建出 APK，并修掉「minSdk=26 却链接 Vulkan 1.1 符号」的隐患
