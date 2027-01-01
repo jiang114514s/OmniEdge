@@ -17,3 +17,5 @@ for f in *.comp; do
   "$GLSLANG" -V --target-env vulkan1.1 "$f" -o "$out"
   echo "compiled $f -> $out"
 done
+
+python3 embed.py

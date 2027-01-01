@@ -1,0 +1,127 @@
+== test_q4_roundtrip_and_error_bound
+   OK
+== test_q4_nibble_layout
+   OK
+== test_quantizer_matches_cpp_semantics
+   OK
+== test_omniex_roundtrip_and_alignment
+[convert]   写入 1/21  tok_embeddings.weight (q8_0, 0.0 MB)
+[convert] 完成：/tmp/tmpnejhto54/m.omniex  (0.1 MB, 21 张量)
+   OK
+== test_corrupted_files_are_rejected_cleanly
+[convert]   写入 1/21  tok_embeddings.weight (q8_0, 0.0 MB)
+[convert] 完成：/tmp/tmplksym6j6/good.omniex  (0.1 MB, 21 张量)
+   OK
+== test_meta_sha256_detects_tampering
+[convert]   写入 1/21  tok_embeddings.weight (q8_0, 0.0 MB)
+[convert] 完成：/tmp/tmpid693aao/m.omniex  (0.1 MB, 21 张量)
+   OK
+== test_paged_kv_equals_dense_reference
+   OK
+== test_scheduler_shape
+   OK
+== test_smoothness_judge_rejects_noise_and_accepts_trend
+   OK
+== test_reference_forward_deterministic
+[convert]   写入 1/21  tok_embeddings.weight (q8_0, 0.0 MB)
+[convert] 完成：/tmp/tmp2sshgdtx/m.omniex  (0.1 MB, 21 张量)
+   OK
+== test_rope_matches_hf_rotate_half
+   OK
+== test_cpp_parity_if_binary_present
+    [SKIP] 没有编译 test_forward（先 python scripts/ci_cpp.py）—— 不计入通过
+   OK
+== test_real_model_parity_numpy_vs_cpp
+    [SKIP] 找不到真实 0.5B 模型（models_real/qwen2.5-0.5b-int4.omniex 或 $OMNI_REAL_MODEL）
+    [SKIP] 这条闸门未执行 —— 不算通过，请在 CI 上把模型准备好
+   OK
+== test_docs_do_not_promise_missing_code
+   OK
+== test_arm_cross_compiles_with_dotprod
+   [SKIP] 没有 zig，跳过 ARM 交叉编译校验
+   OK
+== test_loss_figure_draws_holdout_and_floors
+   [SKIP] 没有 matplotlib：No module named 'matplotlib'
+   OK
+== test_release_version_logic_never_goes_backwards
+   OK
+== test_release_assets_exclude_build_artifacts
+   OK
+== test_cli_usage_lists_only_working_commands
+   OK
+== test_default_threads_is_four_and_tuning_is_not_faked
+   OK
+== test_bench_ab_tool_guards_against_stale_binary
+   OK
+== test_every_run_report_command_is_actually_runnable
+   OK
+== test_argmax_audit_tool_reports_sample_size_and_ci
+   OK
+== test_bench_ab_self_control_validates_the_judging_threshold
+   OK
+== test_release_notes_extraction_handles_official_version
+   OK
+== test_publish_scripts_handle_first_time_release
+   OK
+== test_every_cmake_built_test_is_executed_by_ci
+   OK
+== test_hybrid_finish_failure_path_is_exercised
+   OK
+== test_lmhead_topk_asserts_values_not_only_indices
+   OK
+== test_cpp_tests_have_no_write_only_output_params
+   OK
+== test_gapnow_run_is_bit_exact_reproducible
+      [info] runs/gapnow/curves.json 不存在，跳过复现核对
+   OK
+== test_train_floor_fields_are_self_consistent
+      [info] runs/gapnow/report.json 不存在，跳过
+   OK
+== test_bench_ab_binaries_must_come_from_same_source
+   OK
+== test_kernel_bench_does_not_claim_threads_it_does_not_use
+   OK
+== test_prefill_t1_group_path_matches_batch_path
+   OK
+== test_release_notes_are_this_version_only
+   OK
+== test_official_release_uses_scoped_notes_not_whole_changelog
+   OK
+== test_official_gate_distinguishes_all_green_from_no_ci_records
+   OK
+== test_retracted_numbers_are_never_cited_as_valid
+   OK
+== test_device_numbers_carry_their_provenance_caveat
+   OK
+== test_thread_scaling_is_reported_as_a_range_not_a_point
+   OK
+== test_verify_objective_never_reports_network_failure_as_no_release
+   OK
+== test_release_publishers_refuse_whole_file_notes
+   OK
+== test_gitcode_owner_is_never_defaulted_from_github_login
+   OK
+== test_verify_objective_asserts_official_release_positively
+   OK
+== test_gguf_dequant_matches_encoder
+   OK
+== test_gguf_tensor_names_map_to_engine_names
+   OK
+== test_convert_py_accepts_gguf_directly
+   OK
+== test_gguf_import_is_streaming_not_whole_file
+   OK
+== test_q4_q8_dot_semantics
+    Q4_0 最坏相对误差 0.000e+00（4 种长度）
+   OK
+== test_chunked_lm_head_argmax_matches_full
+    5 种形状 + 5 组边界对抗：分块 argmax 与全量完全一致
+    [skip] 真实模型不存在（D:\全新架构\models_real\qwen2.5-0.5b-int4.omniex），真实 vocab 的分块 argmax 未验证
+   OK
+== test_omniex_format_roundtrip_bytes
+[convert]   写入 1/9  tok_embeddings.weight (q8_0, 0.0 MB)
+[convert] 完成：/tmp/tmpg8v0tu31/roundtrip.omniex  (0.0 MB, 9 张量)
+    9 张量 / 33024 字节 / 64B 对齐 / payload sha256 一致（fef45e8865f4df85...）
+   OK
+
+52/52 通过

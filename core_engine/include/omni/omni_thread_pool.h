@@ -9,6 +9,7 @@
 //   * 调用线程本身也干活（少一次唤醒延迟，且总比等工人快）。
 // -----------------------------------------------------------------------------
 #pragma once
+#include <exception>
 
 #include <atomic>
 #include <condition_variable>
@@ -129,24 +130,17 @@ private:
     // 自旋窗口（us）。**默认 0 = 关闭**，理由见 public 区 set_spin_us 的实测记录：
     // 在 8 vCPU 虚拟机上自旋会把 decode 拖慢 39%~55%，因为 8 个 worker 抢同一批 vCPU。
     // OMNI_SPIN_US 可覆盖（改了要重新测，别照抄别处的结论）。
-    int spin_us_ = 0;
+    std::atomic<int> spin_us_{0};
     // 注意：不要把"已看到的代号"做成共享成员 —— 每个 worker 必须各自记住自己处理到哪一代，
     // 否则第二个 worker 醒来时看到"别人已经更新过 seen"，就会误判无事可做而回去睡觉，
     // 导致 pending_ 永远减不到 0（第一次交叉编译后就是被这个 bug 挂死的）。
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
+    std::exception_ptr failure_;
     std::atomic<uint64_t> dispatch_{0};
 
     // ---- v0.11.1：块级认领 + 调用线程帮忙 + 串行短路 ----
     int64_t job_chunk_ = 0;                 // 当前派发的块大小
     std::atomic<int64_t> claim_next_{0};    // 下一个待领的块号（原子领号）
-    // 真正算完的行数。判断"还有没有活"必须用它，不能用 claim_next_：
-    // 越界的 fetch_add 会把 claim_next_ 推过 total，用它判定会误以为活干完了
-    // （那会让 [某一段, total) 永远没人算 —— test_hybrid 里 1931~2475 行恒为 0）。
-    std::atomic<int64_t> blocks_done_{0};
-    std::atomic<uint32_t> busy_mask_{0};    // 位图：哪些 worker 正在自己干活
-    std::mutex help_mu_;                    // 保护"调用线程帮忙"（try_lock，抢不到就直接等）
-    bool help_allowed_ = true;
-
     // 一次 8 线程派发的**固定开销**（唤醒 + 屏障），单位 us。
     //
     // 实测（tools/probe_dispatch2.cpp，41 轮，8 线程）：

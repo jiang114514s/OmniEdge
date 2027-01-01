@@ -33,7 +33,8 @@ class OmniEngine(private val modelPath: String) {
         val topK: Int = 40,
         val topP: Float = 0.9f,
         val nThreads: Int = 0,          // 0 = 按大核拓扑自动决定
-        val maxContext: Int = 2048
+        val maxContext: Int = 2048,
+        val useVulkan: Boolean = false
     )
 
     @Volatile private var handle: Long = 0L
@@ -67,7 +68,7 @@ class OmniEngine(private val modelPath: String) {
         val file = File(modelPath)
         require(file.exists()) { "模型不存在: " + modelPath }
 
-        handle = nativeLoad(modelPath, params.nThreads, params.maxContext)
+        handle = nativeLoad(modelPath, params.nThreads, params.maxContext, params.useVulkan)
         check(handle != 0L) { "nativeLoad 失败，看 logcat 的 [Omni] 行" }
 
         val metaBytes = nativeMeta(handle)
@@ -214,7 +215,7 @@ class OmniEngine(private val modelPath: String) {
     }
 
     // ---------------- JNI ----------------
-    private external fun nativeLoad(path: String, nThreads: Int, maxContext: Int): Long
+    private external fun nativeLoad(path: String, nThreads: Int, maxContext: Int, useVulkan: Boolean): Long
     private external fun nativeGenerate(
         handle: Long, tokens: IntArray, maxTokens: Int,
         temperature: Float, topK: Int, topP: Float, sink: TokenSink

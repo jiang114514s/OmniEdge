@@ -178,7 +178,7 @@ def iter_files(exts: Set[str]):
     for p in ROOT.rglob("*"):
         if not p.is_file():
             continue
-        if p.suffix.lower() not in exts:
+        if p.suffix.lower() not in exts and not (exts == SRC_EXT and p.name == "CMakeLists.txt"):
             continue
         if any(part in SKIP_DIRS for part in p.parts):
             continue

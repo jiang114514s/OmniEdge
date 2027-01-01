@@ -46,11 +46,11 @@ uint64_t proc_minflt() {
     p += 2;                                   // 跳过 ") "
     // 之后依次是 state(3) ppid(4) ... minflt 是第 10 个字段 → 从 state 起数第 8 个
     int field = 3;
-    char* tok = std::strtok(p, " ");
+    char* save=nullptr; char* tok = strtok_r(p, " ", &save);
     while (tok) {
         if (field == 10) return std::strtoull(tok, nullptr, 10);
         ++field;
-        tok = std::strtok(nullptr, " ");
+        tok = strtok_r(nullptr, " ", &save);
     }
     return 0;
 #else

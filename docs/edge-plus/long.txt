@@ -1,0 +1,5 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] thermal_zone0 = 51.5 C
+{"prefill_tokens": 32, "decode_tokens": 128, "repeat": 5, "prefill_ms_min": 1357.3, "prefill_ms_median": 1417.3, "tok_per_sec_min": 10.19, "tok_per_sec_median": 11.93, "tok_per_sec_max": 14.97, "threads": 4}
+{"ttft_ms": 1476.2, "ttft_measured": true, "minflt_delta": 7350}

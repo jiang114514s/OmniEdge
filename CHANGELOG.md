@@ -2,6 +2,134 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.58] - 2027-01-01
+
+### 主题：x86 默认线程数 4 → 6（实测 +13.7%），并修掉"x86 核数写死 4"
+
+#### 测量
+
+本机（x86 Skylake，8 vCPU，`bench-median 32 64 3`，同轮交替）：
+
+| 线程数 | tok/s 中位 |
+|---|---:|
+| 4 | 19.77 |
+| **6** | **23.01** |
+| 8 | 22.18（回落） |
+
+默认值 A/B（旧默认 4T vs 新默认 6T，3 轮交替）：
+
+| 轮 | 旧（4T） | 新（6T） | 差 |
+|---|---:|---:|---:|
+| 1 | 19.24 | 21.49 | +11.7% |
+| 2 | 19.82 | 22.53 | +13.7% |
+| 3 | 19.57 | 23.03 | +17.7% |
+
+中位 **+13.7%**（3 轮全正，超过 ±4.4% 噪声门槛）。
+
+#### 改了什么
+
+- `core_engine/src/omni_affinity.cpp` 的 x86 分支：`const unsigned n = 4;` →
+  `std::thread::hardware_concurrency()`（这台机器真实是 8，以前被写死成 4，
+  连"有哪些核"都看错了）。
+- `recommend_threads()` 的上限：x86 `cap = 6`；**ARM 保持 4** —— 手机侧 5 线程
+  实测更慢（`omni_cli.cpp` 里原本就有这条注释："SM8550 实测 4 线程最优，
+  5 线程反而更慢"），所以只放开 x86。
+- `tools/omni_cli.cpp` 的默认线程数：非 Android 从 4 改 6（Android 仍 4）。
+
+#### 说明
+
+- 手机侧行为**未改**：ARM 仍是 4 线程、仍是 SM8550 实测的那个 4。
+- 手机 App 默认走 `recommend_threads`（`nThreads = 0`），现在 x86 上是 6、
+  Android 上还是 4。
+- 验证：`tests/run_all.py` 52/52；`ci_cpp --jobs 4` 6/6 测试、[OK] 98 / FAIL 0、
+  python 11/11、parity 2 组。
+
+#### 下一轮该做的（本轮未做）
+
+- **GPU 混合路径在手机上净亏**（finalab：CPU 23.70 vs 混合 12.48）。
+  根因是 Q8_0 shader 每个线程串行算一整行 896 次乘加，workgroup 内没有
+  并行拆行。修法是把 workgroup 改成"多线程协作算一行"，但**本机没有 Vulkan
+  设备，改完无法验证性能**，所以本轮没动。
+- 真正的带宽利用率只有约 7%（手机 3.6 GB/s vs LPDDR5 50 GB/s），说明瓶颈
+  在并行度/ALU 而不是内存 —— 这也是 shader 那条路值得修的理由。
+## [0.11.0-dev.57] - 2027-01-01
+
+### 主题：把 SM8550 真机那一轮的 EdgePlus 改动合回主干 —— 手机 CPU 5.27 → 16.72 tok/s（3.2×）
+
+来源：用户给的 `OmniEdge-dev56-EdgePlus-SM8550.zip`（本地构建，非上游发布）。
+基线是 dev.56（`df8df495`）+ 一轮 SM8550 真机修复；证据在 `docs/edge-plus/` 与
+`docs/SM8550-dev56/`，汇总在仓库根的 `EDGE_OPTIMIZATION.md`。
+
+### 真机实测（OnePlus PKG110 / SM8550 / Adreno 740 / Android 15，4 线程，未锁频）
+
+| 日志 | 配置 | 逐次结果 | 中位 |
+|---|---|---|---:|
+| abc | 旧 dev.56 手机修复版 CPU 重编 | 5.27 / 4.45 / 5.87 | **5.27** |
+| abc | 新 CPU | 16.50 / 16.72 / 24.59 | **16.72** |
+| abc | 新 Vulkan 混合 | 11.90 / 16.38 / 16.60 | 16.38 |
+| finalab | 最终嵌入 shader 构建，CPU | 27.16 / 23.70 / 20.49 | **23.70** |
+| finalab | 最终嵌入 shader 构建，混合 | 12.48 / 14.58 / 12.13 | 12.48 |
+
+prefill 32 token 中位：2349.22 ms → 1154.07 ms（abc 组）→ 870.44 ms（finalab，CPU）。
+两组共 384 次混合输出层调用，无失败。**仅输出层混合，不是全 GPU**。
+long（同进程 bench-median 32 128 5）10.19–14.97，中位 11.93。
+portable（通用 ARM64 无 Vulkan 非 DOTPROD）单次 12.70。
+不同轮次受温度、系统负载、标定影响 —— 不承诺跨机型加速，不把峰值当持续速度。
+
+### 改动
+
+- **线程池重写**：工作线程与调用方持续领块，按代等待全部返回；锁外自旋，
+  异常在归队后重抛。去掉了 dev.56 那套 `blocks_done_` / `help_mu_` / `busy_mask_`
+  的 try_lock 帮忙与串行补齐循环（那是"不漏行"的兜底，但每块一次原子计数 +
+  每次等待一次 try_lock，是 decode 的固定开销）。
+- **ARM64 DOTPROD Q4×Q8 四行共用激活**：保留尾行、标量、无 DOTPROD 路径；
+  NEON scale 改走查表（`fp16_scale`）。
+- **Vulkan**：权重在兼容内存类型上直接映射写入，否则 staging + 传输屏障
+  （手机实测走 staging，日志 `upload=staging bytes=144643072`）；
+  按 dtype 缓存管线；修 Q4 高低半字节下标；校验 shader 长度与魔数；
+  标定样本 512 → 8192 行且并行跑 CPU 对照。
+- **嵌入 SPIR-V**（`core_engine/src/omni_spv.inc`，由 `shaders/embed.py` 生成）：
+  Android 端不再依赖外部 `.spv` 文件。
+- **JNI/Android**：`nativeLoad` 增加 `useVulkan` 参数；`Session` 持有后端
+  生命周期；Android ARM64 去掉无效 `-mfpu=neon`；Gradle 加 `-PomniVulkan` /
+  `-PomniDotprod` 开关。
+- **`QwenChat.kt`**：Qwen2.5 ChatML 对话模板（新文件）。
+- **`test_edge.cpp`**：线程池 1600 次派发精确覆盖 + 异常恢复；带模型时另测
+  GPU Q4/Q8 切换与 32 步 logits（新文件，CMake 的 `edge_pool` 测试）。
+- **`test_prefill_parity`**：改成按"实际批长 × 每层 7 个投影 × dtype"精确断言
+  批/逐行计数，不再按构建能力分岔。
+- **`bench_breakdown`**：补 tied embedding（`tok_embeddings.weight`）与
+  "单独串行耗时/…（非占比）"的措辞。
+- 若干小修：`omni_proc.cpp` 用 `strtok_r`；`omni_hybrid` 标定 8192 行且 CPU 对照并行；
+  `omni_cli` 的 `OMNI_VK` 只接受 0/1/mock。
+
+### 本机（x86 Skylake，4 线程）复测
+
+合入后同机交替 A/B（`bench-median 32 64 5`，3 轮）：
+
+| 轮 | 旧（dev.56 二进制） | 新（合入后） | 差 |
+|---|---:|---:|---:|
+| 1 | 19.57 | 20.59 | +5.2% |
+| 2 | 19.98 | 20.54 | +2.8% |
+| 3 | 20.39 | 21.32 | +4.6% |
+
+中位 +4.6%（略高于 ±4.4% 噪声门槛，但样本少，只作参考）。
+注意：本机当前基线约 19–20 tok/s，与 12-24 测的 9.33 不同 —— 机器状态变了
+（负载进程不同），**跨天数字不可比，只认同轮交替**。
+
+### 验证
+
+- `tests/run_all.py` 52/52
+- `scripts/ci_cpp.py --jobs 4`：6/6 测试、[OK] 98 / FAIL 0、python 11/11、parity 2 组
+- `test_edge` 单独编（zig，AVX2）并跑：`pool 1600 dispatches + exception recovery PASS`
+
+### 未验证 / 遗留
+
+- **真机数字来自用户提供的 zip 里的日志**，不是本机复现；本机没有 Android 设备。
+- Vulkan 混合在手机上**比纯 CPU 慢**（16.38 vs 16.72；finalab 12.48 vs 23.70）——
+  输出层只有 151936 行、每 token 一次 dispatch，GPU 同步开销吃掉了收益。
+  `EDGE_OPTIMIZATION.md` 如实记录了这一点，没有把 Vulkan 说成加速。
+- APK 未构建、未安装、未启动（zip 里也没有 APK）。
 ## [0.11.0-dev.55] - 2026-12-24
 
 ### 主题：试了"整数 Q8×Q8 的 lm_head 内核"—— 单内核快 19%，端到端 **0%**，如实回退

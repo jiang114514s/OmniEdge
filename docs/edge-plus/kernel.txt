@@ -1,0 +1,39 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+== 内核正确性回归（Q4_0 / Q8_0 dot vs 标量参考）==
+     Q4_0 最坏相对误差 1.345e-06（判据 < 1e-5）
+  [ OK ] Q4_0 dot 内核 == 标量参考（6 种长度，含 4864）
+     Q8_0 最坏相对误差 1.017e-06（判据 < 1e-5）
+  [ OK ] Q8_0 dot 内核 == 标量参考（4 种长度，含 lm_head 的 896）
+  [ OK ] quantize_row_q8_0_sums 的 xsum == Σqx（-8 偏移的补偿项）
+     int dot rel=0.000e+00（got=3.92821050 ref=3.92821050）
+  [ OK ] 整数点积内核 == 整数标量参考（1e-5，同一算术只差归约顺序）
+     4 行 kernel vs 单行：13 行中 0 行不逐位相同
+     4 行 kernel vs 单行最坏相对误差 0.000e+00
+     尾巴路径（rows=7，后 3 行）逐位不同行数：0
+  [ OK ] 整数矩阵乘尾巴路径与单行点积逐位一致
+  [ OK ] 整数矩阵乘 4 行 kernel == 单行点积（1e-4；逐位差异如实打印）
+     [记录] Q4_0 n=4864 逐位一致 21/256，最坏相对误差 1.651e-04（不断言）
+     页数：顺序 12 / 乱序 12（预期 12 = 2 层 × ⌈700/128⌉）
+  [ OK ] 分页 KV：700 token × 2 层 = 12 页（每层 6 页）
+  [ OK ] 分页 KV：写入顺序不影响峰值页数（页池按层共享）
+  [ OK ] 分页 KV：700 token × 2 层逐值读回正确
+  [ OK ] 分页 KV：顺序/乱序写入后读到的数据一致（页物理位置无关）
+  [ OK ] 分页 KV：reset(256) 只保留前 2 页（255 可读 / 256 不可读）
+  [ OK ] 分页 KV：reset(0) 归还全部页（pages_allocated == 0）
+  [ OK ] 分页 KV：reset 后单层重新分配 3 页（页池可复用，不是泄漏）
+     vocab=5000 全量 argmax=3807（分块 1/7/256/2048/4999 与之一致）
+  [ OK ] lm_head 分块 argmax == 全量 argmax（5 种 chunk，含不满页）
+  [ OK ] lm_head 分块 argmax 边界：首位 / 块尾 / 块首 / 末位
+  [ OK ] matmul_topk 下标 == 全量（该形状）
+  [ OK ] matmul_topk 的值 == 全量（该形状）
+  [ OK ] matmul_topk 下标 == 全量（该形状）
+  [ OK ] matmul_topk 的值 == 全量（该形状）
+  [ OK ] matmul_topk 下标 == 全量（该形状）
+  [ OK ] matmul_topk 的值 == 全量（该形状）
+  [ OK ] matmul_topk 下标 == 全量（该形状）
+  [ OK ] matmul_topk 的值 == 全量（该形状）
+  [ OK ] matmul_topk 写回的整行 == 逐行点积（全部形状）
+
+[CHECK-SITES] 24  ([OK] 24 / [FAIL] 0 / [SKIP] 0)
+
+全部通过（0 个失败，0 条跳过）

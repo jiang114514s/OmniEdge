@@ -1,0 +1,33 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+  chunk=1      6 个位置比对完成（累计不一致 0）
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+  chunk=7      6 个位置比对完成（累计不一致 0）
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+  chunk=2048   6 个位置比对完成（累计不一致 0）
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+  chunk=151936 6 个位置比对完成（累计不一致 0）
+
+[CHECK-SITES] 25  ([OK] 25 / [FAIL] 0)
+PASS: decode_topk 的 top-5 == 全量 logits 的 top-5（下标与数值）

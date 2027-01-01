@@ -31,6 +31,10 @@ android {
                 // -O3 + 关掉 FMA 重排：保证手机与 Colab 的 logits 一致
                 cppFlags += listOf("-std=c++17", "-O3", "-ffp-contract=off", "-fno-fast-math")
                 arguments += listOf("-DANDROID_STL=c++_shared")
+                val vk = project.findProperty("omniVulkan")?.toString() ?: "ON"
+                val dot = project.findProperty("omniDotprod")?.toString() ?: "OFF"
+                require(vk in listOf("ON", "OFF") && dot in listOf("ON", "OFF"))
+                arguments += listOf("-DOMNI_ANDROID_VULKAN=$vk", "-DOMNI_ARM_DOTPROD=$dot")
                 // -PomniLlamaDir=/path/to/llama.cpp → 转成 CMake 的 OMNI_LLAMA_DIR
                 // （docs/android.md 里写了这个开关，但以前 gradle 侧根本没接线）
                 (project.findProperty("omniLlamaDir") as String?)?.let { dir ->

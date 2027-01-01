@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
     const double med_topk = median(topk_ms);
     if (med_full > 0) {
         std::printf("  topk 省下 %.1f%%\n", (med_full - med_topk) / med_full * 100.0);
-        std::printf("  => 非 lm_head 部分约 %.2f ms/token\n", med_topk);
+        std::printf("  => 含输出层的 topk 总耗时约 %.2f ms/token\n", med_topk);
     }
 
     // ---- 3. lm_head 单独 ----
@@ -164,6 +164,7 @@ int main(int argc, char** argv) {
     }
     const omni::TensorView* lh = lf.find("output.weight");
     if (!lh) lh = lf.find("lm_head.weight");
+    if (!lh) lh = lf.find("tok_embeddings.weight"); // tied output, as in Qwen2Runner
     if (!lh) {
         std::printf("\n[2] lm_head 单独：文件里没有 output.weight / lm_head.weight\n");
         return 0;
@@ -196,8 +197,8 @@ int main(int argc, char** argv) {
     report(lh_ms, "lm_head");
     const double med_lh = median(lh_ms);
     if (med_full > 0) {
-        std::printf("  占 full decode 的 %.1f%%\n", med_lh / med_full * 100.0);
-        std::printf("  占 topk decode 的 %.1f%%\n",
+        std::printf("  单独串行耗时 / full decode（非占比） %.1f%%\n", med_lh / med_full * 100.0);
+        std::printf("  单独串行耗时 / topk decode（非占比） %.1f%%\n",
                     med_topk > 0 ? med_lh / med_topk * 100.0 : 0.0);
     }
 

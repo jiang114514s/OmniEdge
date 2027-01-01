@@ -1,0 +1,60 @@
+===old
+62000
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+{"prefill_tokens": 32, "prefill_ms": 2349.22, "decode_tokens": 64, "decode_ms": 12148.52, "tok_per_sec": 5.27, "threads": 4}
+===cpu
+65200
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+{"prefill_tokens": 32, "prefill_ms": 1276.47, "decode_tokens": 64, "decode_ms": 3879.48, "tok_per_sec": 16.50, "threads": 4}
+===vk
+68700
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] 设备无 VK_EXT_external_memory_host -> 权重走一次性上传（非零拷贝）
+[omni] accel: Adreno (TM) 740 (vulkan 1.3) uma=0 hostmem=0 align=0
+[omni] 本设备不支持零拷贝导入，权重将一次性上传到显存（+145 MB）
+[omni] upload=staging bytes=144643072
+{"prefill_tokens": 32, "prefill_ms": 1169.13, "decode_tokens": 64, "decode_ms": 5377.99, "tok_per_sec": 11.90, "threads": 4}
+hybrid calls=64 failures=0 rows=2448000
+===vk
+70300
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] 设备无 VK_EXT_external_memory_host -> 权重走一次性上传（非零拷贝）
+[omni] accel: Adreno (TM) 740 (vulkan 1.3) uma=0 hostmem=0 align=0
+[omni] 本设备不支持零拷贝导入，权重将一次性上传到显存（+145 MB）
+[omni] upload=staging bytes=144643072
+{"prefill_tokens": 32, "prefill_ms": 1294.93, "decode_tokens": 64, "decode_ms": 3906.17, "tok_per_sec": 16.38, "threads": 4}
+hybrid calls=64 failures=0 rows=1497856
+===cpu
+72600
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+{"prefill_tokens": 32, "prefill_ms": 1154.07, "decode_tokens": 64, "decode_ms": 3828.40, "tok_per_sec": 16.72, "threads": 4}
+===old
+71500
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+{"prefill_tokens": 32, "prefill_ms": 3038.06, "decode_tokens": 64, "decode_ms": 14380.75, "tok_per_sec": 4.45, "threads": 4}
+===cpu
+66800
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+{"prefill_tokens": 32, "prefill_ms": 1086.42, "decode_tokens": 64, "decode_ms": 2603.15, "tok_per_sec": 24.59, "threads": 4}
+===old
+71900
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+{"prefill_tokens": 32, "prefill_ms": 2197.68, "decode_tokens": 64, "decode_ms": 10899.69, "tok_per_sec": 5.87, "threads": 4}
+===vk
+68300
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] 设备无 VK_EXT_external_memory_host -> 权重走一次性上传（非零拷贝）
+[omni] accel: Adreno (TM) 740 (vulkan 1.3) uma=0 hostmem=0 align=0
+[omni] 本设备不支持零拷贝导入，权重将一次性上传到显存（+145 MB）
+[omni] upload=staging bytes=144643072
+{"prefill_tokens": 32, "prefill_ms": 1308.59, "decode_tokens": 64, "decode_ms": 3855.82, "tok_per_sec": 16.60, "threads": 4}
+hybrid calls=64 failures=0 rows=1312832

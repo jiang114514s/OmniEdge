@@ -240,7 +240,7 @@ static float vec_dot_q4_0_neon(const block_q4_0* w, const float* x, int64_t n) {
         const uint8x16_t lo = vandq_u8(q, vdupq_n_u8(0x0F));
         const uint8x16_t hi = vshrq_n_u8(q, 4);
         const float* xb = x + i * kQK;
-        const float32x4_t d4 = vdupq_n_f32(fp16_to_fp32(w[i].d));
+        const float32x4_t d4 = vdupq_n_f32(fp16_scale(w[i].d));
 
         // 低半字节 -> x[0..15]
         const uint16x8_t lo_a = vmovl_u8(vget_low_u8(lo));       // 低 8 个
@@ -271,7 +271,7 @@ static float vec_dot_q8_0_neon(const block_q8_0* w, const float* x, int64_t n) {
         const int8x16_t q0 = vld1q_s8(w[i].qs);
         const int8x16_t q1 = vld1q_s8(w[i].qs + 16);
         const float* xb = x + i * kQK;
-        const float32x4_t d4 = vdupq_n_f32(fp16_to_fp32(w[i].d));
+        const float32x4_t d4 = vdupq_n_f32(fp16_scale(w[i].d));
 
         const int16x8_t q0l = vmovl_s8(vget_low_s8(q0));
         const int16x8_t q0h = vmovl_s8(vget_high_s8(q0));
@@ -712,7 +712,7 @@ static float vec_dot_q4_0_q8_0_neon(const block_q4_0* w, const block_q8_0* xq,
         acc = vdotq_s32(acc, lo, xl);
         acc = vdotq_s32(acc, hi, xh);
         const int32_t isum = vaddvq_s32(acc) - 8 * xsum[i];
-        sum += fp16_to_fp32(w[i].d) * fp16_to_fp32(xq[i].d) * static_cast<float>(isum);
+        sum += fp16_scale(w[i].d) * fp16_scale(xq[i].d) * static_cast<float>(isum);
 #else
         // 无 dotprod 的通用 aarch64：vmull 成 i16 再 vpadal 累加
         int32x4_t acc = vdupq_n_s32(0);
@@ -721,7 +721,7 @@ static float vec_dot_q4_0_q8_0_neon(const block_q4_0* w, const block_q8_0* xq,
         acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(hi), vget_low_s8(xh)));
         acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(hi), vget_high_s8(xh)));
         const int32_t isum = vaddvq_s32(acc) - 8 * xsum[i];
-        sum += fp16_to_fp32(w[i].d) * fp16_to_fp32(xq[i].d) * static_cast<float>(isum);
+        sum += fp16_scale(w[i].d) * fp16_scale(xq[i].d) * static_cast<float>(isum);
 #endif
     }
     return sum;
@@ -740,6 +740,33 @@ float vec_dot_q4_0_q8_0(const block_q4_0* w, const block_q8_0* xq,
 
 void matmul_q4_0_q8(const block_q4_0* w, int64_t n_rows, int64_t n_cols,
                     const block_q8_0* xq, const int32_t* xsum, float* y) {
+#if defined(OMNI_NEON) && defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__)
+    if (!g_force_scalar && n_rows>=4) {
+        const int64_t blocks=n_cols/kQK;
+        int64_t r=0;
+        // Four independent accumulators; same per-row block order and correction.
+        for (;r+3<n_rows;r+=4) {
+            float sums[4]={};
+            for (int64_t i=0;i<blocks;++i) {
+                const auto xl=vld1q_s8(xq[i].qs), xh=vld1q_s8(xq[i].qs+16);
+                const float dx=fp16_scale(xq[i].d);
+                const int bias=8*xsum[i];
+                for (int k=0;k<4;++k) {
+                    const auto& t=w[(r+k)*blocks+i];
+                    auto q=vld1q_u8(t.qs);
+                    auto lo=vreinterpretq_s8_u8(vandq_u8(q,vdupq_n_u8(15)));
+                    auto hi=vreinterpretq_s8_u8(vshrq_n_u8(q,4));
+                    auto acc=vdotq_s32(vdupq_n_s32(0),lo,xl);
+                    int d=vaddvq_s32(vdotq_s32(acc,hi,xh))-bias;
+                    sums[k]+=fp16_scale(t.d)*dx*static_cast<float>(d);
+                }
+            }
+            for (int k=0;k<4;++k) y[r+k]=sums[k];
+        }
+        for (;r<n_rows;++r) y[r]=vec_dot_q4_0_q8_0_neon(w+r*blocks,xq,xsum,n_cols);
+        return;
+    }
+#endif
     // 行内串行、行间由调用方并行 —— 与 float 版本同样的确定性约定。
 #if defined(__AVX2__)
     if (!g_force_scalar) {

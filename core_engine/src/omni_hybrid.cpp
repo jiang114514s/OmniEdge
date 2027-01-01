@@ -1,3 +1,4 @@
+#include <cstdio>
 // core_engine/src/omni_hybrid.cpp
 #include "omni/omni_hybrid.h"
 
@@ -95,15 +96,15 @@ bool HybridExecutor::bind(const void* host_ptr, size_t bytes, int* handle, std::
 void HybridExecutor::calibrate(int key, const void* w, DType dtype, const float* x, float* y,
                               int64_t rows, int64_t cols, int64_t sample_rows) {
     if (!gpu_enabled() || rows <= 0) return;
-    const int64_t n = std::min<int64_t>({sample_rows, rows, 512});
+    const int64_t n = std::min<int64_t>({sample_rows, rows, 8192});
     if (n < 8) return;
 
     // 采样缓冲：GPU 与 CPU 各用一份，**绝不碰调用方的 y**。
     // 早期版本直接拿 y 做采样，把 y[0..n) 写成了标定结果 —— 于是
     // "上传字节数 == 权重字节数（且仅一次）"和"结果 == 纯 CPU"必然崩。
-    // n <= 512，只在第一次 gemv 分配一次。
+    // n <= 8192，只在第一次 gemv 分配一次。
     static thread_local std::vector<float> gpu_scratch;
-    static thread_local std::vector<float> cpu_scratch;
+    std::vector<float> cpu_scratch;
     if (static_cast<int64_t>(gpu_scratch.size()) < n) gpu_scratch.resize(static_cast<size_t>(n));
     if (static_cast<int64_t>(cpu_scratch.size()) < n) cpu_scratch.resize(static_cast<size_t>(n));
 
@@ -124,7 +125,7 @@ void HybridExecutor::calibrate(int key, const void* w, DType dtype, const float*
     }
     for (int rep = 0; rep < kCalibReps; ++rep) {
         const double c0 = now_ms();
-        cpu_rows_scratch(w, dtype, x, cpu_scratch.data(), 0, n, cols);
+        if (pool_) pool_->parallel_for(n, [&](int64_t b,int64_t e){cpu_rows_scratch(w,dtype,x,cpu_scratch.data(),b,e,cols);}); else cpu_rows_scratch(w,dtype,x,cpu_scratch.data(),0,n,cols);
         min_cpu_ms = std::min(min_cpu_ms, now_ms() - c0);
     }
 
@@ -184,7 +185,7 @@ void HybridExecutor::gemv(int key, const void* w, DType dtype, const float* x, f
     if (submitted) {
         if (!accel_->finish(&err)) {
             // GPU 半路失败：用 CPU 补齐这一段，保证结果正确（宁可慢，不可错）
-            stats_.gpu_failures++;
+            stats_.gpu_failures++; std::fprintf(stderr, "GPU fallback: %s\n", err.c_str());
             cpu_rows(w, dtype, x, y, 0, plan.gpu_rows, cols);
             disabled_ = true;
         } else {
@@ -193,7 +194,7 @@ void HybridExecutor::gemv(int key, const void* w, DType dtype, const float* x, f
             stats_.gpu_ms_total += now_ms() - t0;
         }
     } else {
-        stats_.gpu_failures++;
+        stats_.gpu_failures++; std::fprintf(stderr, "GPU fallback: %s\n", err.c_str());
         cpu_rows(w, dtype, x, y, 0, plan.gpu_rows, cols);
         disabled_ = true;      // 一次失败就永久退化，避免每层都试错
     }

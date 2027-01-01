@@ -567,7 +567,8 @@ void Qwen2Runner::matmul_batch(const TensorView& w, const float* X, float* Y,
     const TensorView* wt = &w;
     pool_->parallel_for(rows, [wt, X, Y, T, rows, cols](int64_t begin, int64_t end) {
         // 每个线程一段行，段内复用同一块 rowbuf（只解包一次权重）
-        std::vector<float> rowbuf(static_cast<size_t>(cols));
+        static thread_local std::vector<float> rowbuf;
+        if (rowbuf.size()<static_cast<size_t>(cols)) rowbuf.resize(static_cast<size_t>(cols));
         for (int64_t r = begin; r < end; ++r) {
             dequant_row_into(*wt, r, cols, rowbuf.data());
             for (int64_t t = 0; t < T; ++t) {

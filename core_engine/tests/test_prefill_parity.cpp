@@ -9,6 +9,8 @@
 //   ./test_prefill_parity ../models/tiny.omniex
 // -----------------------------------------------------------------------------
 #include <cmath>
+#include <algorithm>
+#include "omni/omni_ops.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -90,9 +92,11 @@ int main(int argc, char** argv) {
     }
     report(step_ok, "逐 token 解码全部返回 true");
 
+    if(!step_ok || step.empty() || step.size()!=batched.size()){report(false,"invalid logits shape");return finish();}
     double max_diff = 0.0;
     int arg_b = 0, arg_s = 0;
     for (size_t i = 0; i < batched.size(); ++i) {
+        if(!std::isfinite(batched[i]) || !std::isfinite(step[i])){report(false,"nonfinite logits");return finish();}
         max_diff = std::fmax(max_diff, std::fabs(double(batched[i]) - double(step[i])));
         if (batched[i] > batched[arg_b]) arg_b = static_cast<int>(i);
         if (step[i] > step[arg_s]) arg_s = static_cast<int>(i);
@@ -123,21 +127,25 @@ int main(int argc, char** argv) {
                   static_cast<long long>(batch_delta),
                   static_cast<long long>(serial_delta), tokens.size());
     if (tokens.size() >= 2) {
-#if defined(__AVX2__)
-        // AVX2 构建：融合批 kernel 存在，prefill 必须走批路径、且不能有任何退化。
-        report(batch_delta > 0, "prefill 走了批路径（batch_gemv_calls 增加）", cbuf);
-        report(serial_delta == 0, "prefill 没有退化成逐行（serial_gemv_calls 未增加）", cbuf);
-#else
-        // 标量构建：**没有**融合批 kernel，prefill 必然逐行。
-        //
-        // 这一点是加断言时被实测暴露出来的（ci_cpp 的标量构建报
-        // batch=+0 serial=+14）。它不是 bug，是事实：批化的收益来自
-        // AVX2 融合 kernel，标量路径本来就没有。所以断言要按构建能力分岔，
-        // 而不是假装标量也该走批 —— 那样测试会撒谎。
-        std::printf("  [INFO] 标量构建：无融合批 kernel，prefill 逐行是预期行为\n");
-        report(serial_delta > 0, "标量构建下 prefill 逐行处理（batch_gemv_calls 为 0）", cbuf);
-        report(batch_delta == 0, "标量构建下不虚报批路径计数", cbuf);
+        bool fused=omni::int_dot_enabled();
+#if defined(__AVX2__) || defined(OMNI_ENGINE_AVX2)
+        fused=true;
 #endif
+        int64_t expected_batch=0,expected_serial=0;
+        for(int left=int(tokens.size());left>0;left-=runner.batch_cap()){
+            const int t=std::min(left,runner.batch_cap());
+            if(t<2)continue;
+            for(unsigned l=0;l<runner.file().header().n_layer;++l){
+                for(auto key:{"attn_q","attn_k","attn_v","attn_o","ffn_gate","ffn_up","ffn_down"}){
+                    auto w=runner.file().find("blk."+std::to_string(l)+"."+key+".weight");
+                    if(!w){report(false,"missing projection");return finish();}
+                    if(fused && t<=8 && w->dtype==omni::DType::Q4_0) ++expected_batch;
+                    else ++expected_serial;
+                }
+            }
+        }
+        report(batch_delta==expected_batch,"exact fused batch count",cbuf);
+        report(serial_delta==expected_serial,"exact generic batch count",cbuf);
     } else {
         // 断言"单 token 时两个计数都不动" —— 这仍然是一条真断言，
         // 而且能抓住"T==1 也被错误计进批路径"的记账 bug。

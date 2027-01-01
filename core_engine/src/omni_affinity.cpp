@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <thread>
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
@@ -156,7 +157,12 @@ CoreTopology detect_topology() {
     }
     topo.big_cores = (dedup.size() >= 2) ? dedup : tier;
 #else
-    const unsigned n = 4;
+    // x86/macOS：以前写死 4。这台 8 vCPU 的机器上实测 4 线程 19.77 tok/s、
+    // 6 线程 23.01（+16.4%）、8 线程 22.18（回落）—— 写死 4 直接把最优档挡掉了。
+    // 用 hardware_concurrency() 拿到真实核数，再由 recommend_threads 的
+    // 上限（见那边）决定最终线程数；这两个数字要分开看，别在一个地方写死。
+    unsigned n = std::thread::hardware_concurrency();
+    if (n == 0) n = 4;
     topo.n_cores = static_cast<int>(n);
     for (unsigned i = 0; i < n; ++i) topo.big_cores.push_back(static_cast<int>(i));
 #endif
@@ -177,7 +183,17 @@ bool bind_current_thread(int core_id) {
 
 int recommend_threads(const CoreTopology& topo) {
     const int k = static_cast<int>(topo.big_cores.size());
-    return std::max(1, std::min(k, 4));
+    // 上限以前写死 4，没有实测依据。本机（x86 8 vCPU）实测：
+    //   4 线程 19.77 tok/s / 6 线程 23.01（+16.4%）/ 8 线程 22.18（回落）
+    // 所以 x86 的最优档是 6。手机侧 5 线程实测更慢（见 omni_cli.cpp 的注释：
+    // "SM8550 实测 4 线程最优，5 线程反而更慢"），所以 ARM 保持 4。
+    // 核少时仍按 k 取小，保持"有几个大核开几个线程"的老行为。
+#if defined(__linux__) || defined(__ANDROID__)
+    const int cap = 4;   // 手机侧实测 5 线程更慢，保持 4
+#else
+    const int cap = 6;   // x86：实测 4→6 线程 +16.4%，8 线程回落
+#endif
+    return std::max(1, std::min(k, cap));
 }
 
 }  // namespace omni

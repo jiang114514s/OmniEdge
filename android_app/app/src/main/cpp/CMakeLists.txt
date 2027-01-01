@@ -42,19 +42,27 @@ target_include_directories(omni_jni PRIVATE
     ${OMNI_REPO_ROOT}/core_engine/include
 )
 
-# 没编 Vulkan 时 make_vulkan_backend() 返回 nullptr（omni_accel.cpp 里的 #if 分支），
-# 所以这里不需要 Vulkan 依赖；想开就加 -DOMNI_HAVE_VULKAN + 链接 vulkan。
-
-# NEON + 关掉 FMA 收缩：保证手机与 Colab 的 logits 逐位一致
+option(OMNI_ANDROID_VULKAN "Include embedded Vulkan backend (runtime opt-in)" ON)
+if(OMNI_ANDROID_VULKAN)
+    find_library(OMNI_VULKAN_LIB vulkan REQUIRED)
+    target_sources(omni_jni PRIVATE ${OMNI_REPO_ROOT}/core_engine/src/omni_vk.cpp)
+    target_compile_definitions(omni_jni PRIVATE OMNI_HAVE_VULKAN=1 OMNI_EMBED_SPV=1)
+    target_link_libraries(omni_jni PRIVATE ${OMNI_VULKAN_LIB})
+endif()
 target_compile_options(omni_jni PRIVATE
     -O3
     -ffp-contract=off
     -fno-fast-math
     -funroll-loops
-    -mfpu=neon
     -Wall
 )
 
+option(OMNI_ARM_DOTPROD "Require ARMv8.2 dotprod device" OFF)
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    target_compile_options(omni_jni PRIVATE -mfpu=neon)
+elseif(OMNI_ARM_DOTPROD AND ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(omni_jni PRIVATE -march=armv8.2-a+dotprod)
+endif()
 # 可选：接入 llama.cpp（对照实现 / 真实 tokenizer）
 set(OMNI_LLAMA_DIR "" CACHE PATH "llama.cpp checkout 路径（可选）")
 if(OMNI_LLAMA_DIR AND EXISTS "${OMNI_LLAMA_DIR}/CMakeLists.txt")

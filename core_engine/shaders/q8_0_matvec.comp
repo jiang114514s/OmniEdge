@@ -54,7 +54,7 @@ void main() {
     float acc = 0.0;
     for (int b = 0; b < blocks; ++b) {
         uint off = row_base + uint(b) * 34u;
-        float d = half_to_float(load_u32(off) & 0xFFFFu);
+        float d = unpackHalf2x16(load_u32(off)).x;
         float sub = 0.0;
         for (int j = 0; j < 8; ++j) {
             uint packed = load_u32(off + 2u + uint(j) * 4u);

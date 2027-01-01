@@ -1,0 +1,3 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+{"prefill_tokens": 32, "prefill_ms": 1188.23, "decode_tokens": 64, "decode_ms": 5040.35, "tok_per_sec": 12.70, "threads": 4}

@@ -63,15 +63,15 @@ void main() {
     for (int b = 0; b < blocks; ++b) {
         uint off = row_base + uint(b) * 18u;
         uint d_bits = load_u32(off) & 0xFFFFu;      // 前 2 字节是 fp16 的 d
-        float d = half_to_float(d_bits);
+        float d = unpackHalf2x16(d_bits).x;
         float sub = 0.0;
         for (int j = 0; j < 4; ++j) {
             uint packed = load_u32(off + 2u + uint(j) * 4u);   // 4 字节 = 8 个半字节
             for (int k = 0; k < 4; ++k) {
                 uint lo = (packed >> (8u * uint(k))) & 0x0Fu;
                 uint hi = (packed >> (8u * uint(k) + 4u)) & 0x0Fu;
-                sub += (float(lo) - 8.0) * x[b * 32 + j * 8 + k];
-                sub += (float(hi) - 8.0) * x[b * 32 + j * 8 + k + 4];
+                sub += (float(lo) - 8.0) * x[b * 32 + j * 4 + k];
+                sub += (float(hi) - 8.0) * x[b * 32 + j * 4 + k + 16];
             }
         }
         acc += sub * d;

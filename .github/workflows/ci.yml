@@ -54,6 +54,8 @@ jobs:
           cmake --build build -j
       - name: 单元测试（量化 / 点积 / 线程池 / KV 分页）
         run: ./build/test_ops
+      - name: Thread pool coverage and exception recovery
+        run: ./build/test_edge
       - name: 内核正确性回归（Q4_0/Q8_0 点积 vs 标量参考 / 分块 argmax / KV 分页）
         # SKIP 必须显式可见：静默跳过的闸门比没有闸门更危险。
         run: ./build/test_kernel_correctness

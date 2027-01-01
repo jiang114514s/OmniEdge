@@ -58,6 +58,7 @@ void on_convert_progress(const char* stage, int done, int total, void* user) {
 }
 
 struct Session {
+    std::unique_ptr<omni::AccelBackend> backend; // survives runner teardown
     omni::Qwen2Runner runner;
     int max_ctx = 2048;
     int vocab = 0;
@@ -223,7 +224,7 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL
 Java_com_omniedge_demo_OmniEngine_nativeLoad(JNIEnv* env, jobject /*thiz*/,
-                                            jstring path, jint n_threads, jint max_context) {
+                                            jstring path, jint n_threads, jint max_context, jboolean use_vk) {
     auto* s = new Session();
     s->max_ctx = max_context;
     std::string err;
@@ -231,6 +232,14 @@ Java_com_omniedge_demo_OmniEngine_nativeLoad(JNIEnv* env, jobject /*thiz*/,
         __android_log_print(ANDROID_LOG_ERROR, "Omni", "load failed: %s", err.c_str());
         delete s;
         return 0;
+    }
+    if (use_vk) {
+        auto backend=omni::make_vulkan_backend();
+        if (backend && backend->init(&err) && s->runner.enable_gpu(backend.get(),&err)) {
+            s->backend=std::move(backend);
+        } else {
+            __android_log_print(ANDROID_LOG_WARN,"Omni","Vulkan unavailable, using CPU: %s",backend?err.c_str():"CPU-only build");
+        }
     }
     s->vocab = s->runner.vocab_size();
     s->logits.resize(static_cast<size_t>(s->vocab));
@@ -371,6 +380,7 @@ Java_com_omniedge_demo_OmniEngine_nativeInfo(JNIEnv* env, jobject /*thiz*/, jlon
     const auto& h = s->runner.file().header();
     const auto& topo = s->runner.pool().topology();
     std::ostringstream os;
+    os << "backend=" << (s->runner.gpu_enabled()?"hybrid":"cpu") << " ";
     os << "layers=" << h.n_layer << " hidden=" << h.hidden
        << " heads=" << h.n_head << "/" << h.n_kv_head
        << " vocab=" << h.vocab_size

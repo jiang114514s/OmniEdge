@@ -1,0 +1,13 @@
+/sdcard/Download/oe56test/OmniEdge/core_engine/src/omni_proc.cpp:49:22: warning: 'strtok' is deprecated: strtok() is not thread-safe; use strtok_r() instead [-Wdeprecated-declarations]
+   49 |     char* tok = std::strtok(p, " ");
+      |                      ^
+../omp/include/string.h:125:20: note: 'strtok' has been explicitly marked deprecated here
+  125 |     __attribute__((__deprecated__("strtok() is not thread-safe; use strtok_r() instead")));
+      |                    ^
+/sdcard/Download/oe56test/OmniEdge/core_engine/src/omni_proc.cpp:53:20: warning: 'strtok' is deprecated: strtok() is not thread-safe; use strtok_r() instead [-Wdeprecated-declarations]
+   53 |         tok = std::strtok(nullptr, " ");
+      |                    ^
+../omp/include/string.h:125:20: note: 'strtok' has been explicitly marked deprecated here
+  125 |     __attribute__((__deprecated__("strtok() is not thread-safe; use strtok_r() instead")));
+      |                    ^
+2 warnings generated.

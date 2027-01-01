@@ -1,0 +1,20 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+model   = ../omni5/qwen05.omniex
+vocab   = 151936
+threads = 4
+reps    = 10
+
+prefill(8 tokens) = 253.02 ms  (31.63 ms/token)
+
+[1] decode 分解
+  full         median     59.90 ms  min     43.23  max     65.40      16.69 tok/s
+  topk(1)      median     53.92 ms  min     42.43  max    117.87      18.54 tok/s
+  topk 省下 10.0%
+  => 含输出层的 topk 总耗时约 53.92 ms/token
+
+[2] lm_head 单独
+  tensor=tok_embeddings.weight dtype=3 n_elem=136134656 layout=151936x896
+  lm_head      median     45.32 ms  min     39.32  max     47.17      22.06 tok/s
+  单独串行耗时 / full decode（非占比） 75.7%
+  单独串行耗时 / topk decode（非占比） 84.0%

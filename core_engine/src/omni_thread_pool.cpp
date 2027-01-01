@@ -96,99 +96,39 @@ void ThreadPool::run_segment(int index) {
 
 void ThreadPool::worker_loop(int index) {
     std::unique_lock<std::mutex> lk(mu_);
-    // 兜底 catch：worker 里抛异常会 std::terminate 整个进程（一次 OOM 就是这样把 CLI
-    // 直接打死的）。这里至少让 pending_ 归零，别把调用方一起挂死。
-    try {
-        worker_loop_impl(index, lk);
-    } catch (...) {
-        if (busy_mask_.load(std::memory_order_relaxed) & (1u << index)) {
-            busy_mask_.fetch_and(~(1u << index), std::memory_order_relaxed);
-        }
-        if (--pending_ <= 0) cv_done_.notify_one();
-    }
+    worker_loop_impl(index, lk);
 }
-
 void ThreadPool::worker_loop_impl(int index, std::unique_lock<std::mutex>& lk) {
-    uint32_t seen = 0;                 // per-worker：这一代是不是已经跑过
-    while (true) {
-        // ---- v0.11.2 自旋窗口 ----
-        //
-        // 先在不持锁的情况下自旋等新代号，超过 spin_us_ 才真正睡到 condvar 上。
-        //
-        // 为什么这样安全：generation_ 是 atomic，写端（parallel_for）在持 mu_ 时
-        // 先准备好 job_/job_total_/job_chunk_/pending_，再 ++generation_（release）。
-        // 这边用 acquire 读到新代号，就**一定**能看到那次派发写入的全部字段。
-        //
-        // 为什么需要它：decode 每个 token 要派发上百次，一次 condvar 唤醒往返
-        // 20~88us，累计就是主要开销。自旋命中时只剩几 us。
-        //
-        // 注意 seen 仍然是 per-worker 的局部变量（不能共享，见头文件的警告）。
-        bool spun = false;
-        if (spin_us_ > 0) {
-            const uint64_t deadline = now_us() + static_cast<uint64_t>(spin_us_);
-            while (!stop_ && generation_.load(std::memory_order_acquire) == seen) {
-                if (now_us() >= deadline) break;
-                cpu_relax();
-                spun = true;
-            }
+    uint32_t seen = 0;
+    for (;;) {
+        const int spin = spin_us_.load(std::memory_order_relaxed);
+        if (spin > 0) {
+            lk.unlock(); // Never block publication while waiting for it.
+            const auto deadline = now_us() + spin;
+            while (!stop_ && generation_.load(std::memory_order_acquire)==seen && now_us()<deadline) cpu_relax();
+            lk.lock();
         }
-        (void)spun;
+        cv_start_.wait(lk,[&]{return stop_ || generation_.load()!=seen;});
         if (stop_) return;
-        if (generation_.load(std::memory_order_acquire) == seen) {
-            // 自旋没等到：这才睡。谓词里必须重新检查一次，避免 notify 落在
-            // "自旋超时" 与 "进入 wait" 之间而丢唤醒。
-            cv_start_.wait(lk, [this, &seen]() {
-                return stop_ || generation_.load(std::memory_order_acquire) != seen;
-            });
-            if (stop_) return;
-        }
-        const uint32_t my_gen = generation_.load(std::memory_order_acquire);
-        seen = my_gen;
-        TP_LOG("worker %d woke for gen %u", index, my_gen);
+        seen = generation_.load();
         lk.unlock();
-
-        // 先把"我在忙"标上再领活：调用线程帮忙时靠这个位判断谁可能还占着块。
-        busy_mask_.fetch_or(1u << index, std::memory_order_relaxed);
-        claim_work(job_chunk_, job_total_, job_);
-        busy_mask_.fetch_and(~(1u << index), std::memory_order_relaxed);
-
+        std::exception_ptr error;
+        try {
+            if (sampled_cpus_[index]<0) sampled_cpus_[index]=current_cpu();
+            while (claim_work(job_chunk_,job_total_,job_)) {}
+        } catch (...) { error=std::current_exception(); }
         lk.lock();
-        // 只有"当前代"的完成才计数。
-        // 反例（曾经把测试挂死的 bug）：worker 算完第 g 代时，主线程已经派发了第 g+1 代。
-        // 如果这时仍无条件 --pending_，一次计算会被记两次完成，主线程提前返回，
-        // 下一次 parallel_for 就会和还在跑的 segment 撞上，最终死等。
-        TP_LOG("worker %d finished gen %u (current %u, pending before dec %d)",
-               index, my_gen, generation_.load(std::memory_order_relaxed), pending_);
-        if (my_gen == generation_.load(std::memory_order_relaxed)) {
-            if (--pending_ <= 0) cv_done_.notify_one();
-        }
+        if (error && !failure_) failure_=error;
+        if (--pending_==0) cv_done_.notify_one();
     }
 }
-
-bool ThreadPool::claim_work(int64_t chunk, int64_t total,
-                            const std::function<void(int64_t, int64_t)>& fn) {
-    if (chunk <= 0) return false;
-    // 原子领号：谁先拿到谁干。这就是"块级认领"，也是让被抢占的 worker
-    // 不再拖累全队的关键。
-    //
-    // **领号失败时必须把号"还回去"**：fetch_add 已经推进了 claim_next_，
-    // 越界的线程直接返回会让计数一路涨到 total+chunk*N。而"还有没有活"的判定
-    // 写的是 claim_next_ >= total，于是排队的线程误以为活干完了，提前把 pending_
-    // 减掉 —— 结果 [某一段, total) 从没被任何人算过。
-    // 真实症状：test_hybrid 里 4096 行有 1931 行是 0.0，且第一个错行的位置
-    // 随机器负载漂移（2165 / 1798 / 1468 都见过）。
-    const int64_t b = claim_next_.fetch_add(chunk, std::memory_order_relaxed);
-    if (b >= total) {
-        claim_next_.fetch_sub(chunk, std::memory_order_relaxed);
-        return false;
-    }
-    const int64_t e = std::min(total, b + chunk);
-    fn(b, e);
-    // 只有"真的算完了"才累计 —— 这个计数是调用方判断"还有没有活"的唯一依据。
-    blocks_done_.fetch_add(e - b, std::memory_order_relaxed);
+bool ThreadPool::claim_work(int64_t chunk,int64_t total,
+                            const std::function<void(int64_t,int64_t)>& fn) {
+    const auto b=claim_next_.fetch_add(chunk,std::memory_order_relaxed);
+    if (b>=total) return false;
+    fn(b,std::min(total,b+chunk));
     return true;
 }
-
 void ThreadPool::parallel_for(int64_t total,
                              const std::function<void(int64_t, int64_t)>& fn) {
     if (total <= 0) return;
@@ -219,77 +159,26 @@ void ThreadPool::parallel_for(int64_t total,
         job_total_ = total;
         job_chunk_ = chunk;
         claim_next_.store(0, std::memory_order_relaxed);
-        blocks_done_.store(0, std::memory_order_relaxed);
+        failure_=nullptr;
         pending_ = static_cast<int>(workers_.size());
         // release：与 worker 侧的 acquire 配对。保证自旋的 worker 看到新代号时，
         // 上面这几个字段的写入一定已经可见。
         generation_.fetch_add(1, std::memory_order_release);
     }
     dispatch_.fetch_add(1, std::memory_order_relaxed);
-    help_allowed_ = true;
     cv_start_.notify_all();
-    TP_LOG("dispatch total=%lld chunk=%lld pending=%d gen=%u workers=%zu", (long long)total,
-           (long long)chunk, pending_, generation_.load(std::memory_order_relaxed), workers_.size());
-
-    // 调用线程也领活（从第 0 块起）
-    claim_work(chunk, total, fn);
-
-    // 等剩余 worker：等待期间继续领块，而不是干睡。
-    // 只用 try_lock 抢 help_mu_ —— 抢不到说明别的线程正在帮忙，直接去 cv 等更省 CPU。
-    //
-    // **最后一道保险**：退出等待的唯一判据是"全部行都算完了"，而不是"没有 worker 了"。
-    // pending_ 归零只说明每个 worker 都跑完过自己那一趟，与"每一行都被算过"不是一回事
-    // （某个 worker 被 long-sleep 错过这一次派发时，pending_ 照样会归零）。
-    // 所以这里在 pending_ 归零之后，把剩下的行**由调用线程串行算完**。
-    // 这是唯一可靠的收口：走完这一步 y 一定完整，不会出现"某段恒为 0"。
+    std::exception_ptr error;
+    try {
+        if (sampled_cpus_[0]<0) sampled_cpus_[0]=current_cpu();
+        while (claim_work(chunk,total,fn)) {}
+    } catch (...) { error=std::current_exception(); }
     {
         std::unique_lock<std::mutex> lk(mu_);
-        for (;;) {
-            // 1) 先把能领的活领完（不持锁）
-            lk.unlock();
-            std::unique_lock<std::mutex> hlk(help_mu_, std::try_to_lock);
-            if (hlk.owns_lock()) {
-                claim_work(chunk, total, fn);
-            } else {
-                cpu_relax();
-            }
-            hlk.unlock();
-            lk.lock();
-
-            // 2) 已全部完成 -> 走人
-            if (blocks_done_.load(std::memory_order_relaxed) >= total) break;
-
-            // 3) worker 都收工了但还差行 -> 兜底把剩余的算完
-            if (pending_ <= 0) break;
-
-            // 4) 还有 worker 在跑：短暂让出，等 cv_done_ 或下一轮再领
-            cv_done_.wait_for(lk, std::chrono::microseconds(50));
-        }
-        // pending_ 可能仍 > 0（提前 break 的情形）：等它们真正退出这一代，
-        // 否则下一次派发会和还在跑的 worker 撞上。
-        cv_done_.wait(lk, [this]() { return pending_ <= 0; });
+        cv_done_.wait(lk,[this]{return pending_==0;});
+        job_={};
+        if (!error) error=failure_;
     }
-    // 逐块补齐（串行、在锁外）：不漏行是硬要求，慢一点可以接受。
-    for (;;) {
-        const int64_t b = claim_next_.fetch_add(chunk, std::memory_order_relaxed);
-        if (b >= total) {
-            claim_next_.fetch_sub(chunk, std::memory_order_relaxed);
-            break;
-        }
-        const int64_t e = std::min(total, b + chunk);
-        job_(b, e);
-        blocks_done_.fetch_add(e - b, std::memory_order_relaxed);
-    }
-    // 断言式收口：blocks_done_ 必须正好等于 total。
-    // 不等就是有行被算了两遍（那会破坏"每行写一次"的语义），直接打印出来。
-    {
-        const int64_t done = blocks_done_.load(std::memory_order_relaxed);
-        if (done != total) {
-            std::fprintf(stderr, "[tp] 内部错误：派发 %lld 行只完成 %lld 行\n",
-                         (long long)total, (long long)done);
-        }
-    }
-
+    if (error) std::rethrow_exception(error);
     // ---- 串行短路的判定 ----
     //
     // v0.11.1 修正：原判据是「本次派发**总耗时** < kSerialMs 就把这个规模记为串行」。
@@ -317,7 +206,7 @@ void ThreadPool::parallel_for(int64_t total,
         serial_mode_ = false;
         serial_rows_ = 0;
     }
-    TP_LOG("job %u complete in %.3f ms", generation_, ms);
+
 }
 
 }  // namespace omni

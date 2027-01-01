@@ -1,0 +1,14 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] 设备无 VK_EXT_external_memory_host -> 权重走一次性上传（非零拷贝）
+[omni] upload=staging bytes=65520
+[omni] upload=staging bytes=123760
+[omni] upload=staging bytes=65520
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+[omni] 本设备不支持零拷贝导入，权重将一次性上传到显存（+145 MB）
+[omni] upload=staging bytes=144643072
+pool 1600 dispatches + exception recovery PASS
+q4 24 dispatches max_abs=3.65078e-07
+q8 24 dispatches max_abs=7.89762e-07
+q4 24 dispatches max_abs=3.65078e-07
+decode 32 x 151936 max_abs=8.10623e-06 same_argmax=32 gpu_rows=771488

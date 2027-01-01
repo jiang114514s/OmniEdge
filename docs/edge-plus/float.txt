@@ -1,0 +1,15 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+[omni] simd selfcheck PASS: q4 0.586122 vs 0.586122, q8 -5.504102 vs -5.504101, int PASS 0.584487 vs 0.584487 (vs float 0.586122)
+  [ OK ] 加载 .omniex 模型
+batch_gemv_calls +0   serial_gemv_calls +168
+  [ OK ] 逐 token 解码全部返回 true
+logits=151936  max|diff|=2.599e-05  argmax batch=2 step=2
+  [ OK ] 批量与逐 token 的 logits 长度相同
+  [ OK ] 批量 prefill 与逐 token 的 logits 差 < 1e-3
+  [ OK ] 两条路径 argmax 相同
+  [ OK ] exact fused batch count
+  [ OK ] exact generic batch count
+
+[CHECK-SITES] 7  ([OK] 7 / [FAIL] 0 / [SKIP] 0)
+
+全部通过（0 个失败，0 条跳过）

@@ -738,14 +738,16 @@ int main(int argc, char** argv) {
 #if defined(__ANDROID__)
     int threads = 4;   // SM8550 实测 4 线程最优，5 线程反而更慢（另一台机器）
 #else
-    int threads = 4;
+    // x86 桌面：本机（8 vCPU）实测 4T 19.77 / 6T 23.01（+16.4%）/ 8T 22.18（回落）。
+    // 手机侧的 4T 结论来自完全不同的机器（slow/fast 状态），不能搬到 x86 上。
+    int threads = 6;
 #endif
     if (const char* env = std::getenv("OMNI_THREADS")) {
         const int v = std::atoi(env);
         if (v > 0) threads = v;
     }
     // OMNI_BATCH 可覆盖 prefill 批大小（默认 64）：用来量"批更大是否还划算"
-    int batch = 64;
+    int batch = runner.batch_cap();
     if (const char* env = std::getenv("OMNI_BATCH")) {
         const int v = std::atoi(env);
         if (v > 0) batch = v;
@@ -758,12 +760,12 @@ int main(int argc, char** argv) {
 
     // OMNI_VK=1     -> 真实 Vulkan（没有 loader/设备就自动退回 CPU）
     // OMNI_VK=mock  -> 用 mock 后端走完整混合调度（无 GPU 也能验证调度正确性）
-    if (const char* vk = std::getenv("OMNI_VK")) {
+    if (const char* vk = std::getenv("OMNI_VK"); vk && *vk && std::strcmp(vk,"0") != 0) {
         std::unique_ptr<omni::AccelBackend> backend;
         if (std::strcmp(vk, "mock") == 0) {
             backend = omni::make_mock_backend();
-        } else if (vk[0] != '0') {
-            backend = omni::make_vulkan_backend();
+        } else if (std::strcmp(vk,"1") != 0) {
+            std::fprintf(stderr,"OMNI_VK expects 0, 1 or mock\n"); return 2;
         } else {
             backend = omni::make_vulkan_backend();
         }
@@ -841,7 +843,7 @@ int main(int argc, char** argv) {
             const int rep = argc > 5 ? std::atoi(argv[5]) : 5;
             return cmd_bench_repeat(runner, pre, dec, rep < 1 ? 1 : rep);
         }
-        return cmd_bench(runner, pre, dec);
+        int rc=cmd_bench(runner,pre,dec); if(auto st=runner.hybrid_stats()) std::fprintf(stderr,"hybrid calls=%llu failures=%llu rows=%lld\n",(unsigned long long)st->gpu_calls,(unsigned long long)st->gpu_failures,(long long)st->gpu_rows); return rc;
     }
     std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
     return 2;

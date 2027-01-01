@@ -55,7 +55,7 @@ public:
     // 为什么必须标定：手机 GPU 与 CPU 的吞吐比从 0.3 到 5 都有（取决于内存带宽与驱动），
     // 固定 0.75 在弱 GPU 上会让 GPU 段成为瓶颈（mock 实测 12.6 → 9.9 tok/s 就是这么来的）。
     void calibrate(int key, const void* w, DType dtype, const float* x, float* y,
-                   int64_t rows, int64_t cols, int64_t sample_rows = 256);
+                   int64_t rows, int64_t cols, int64_t sample_rows = 8192);
     bool calibrated() const { return calibrated_; }
 
 private:

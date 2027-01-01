@@ -1,0 +1,16 @@
+Internal ctest changing into directory: /tmp/pluscpu
+Test project /tmp/pluscpu
+    Start 1: omni_ops
+1/5 Test #1: omni_ops .........................   Passed    0.05 sec
+    Start 2: edge_pool
+2/5 Test #2: edge_pool ........................   Passed    0.31 sec
+    Start 3: hybrid_mock
+3/5 Test #3: hybrid_mock ......................   Passed    0.27 sec
+    Start 4: kernel_correctness
+4/5 Test #4: kernel_correctness ...............   Passed    0.12 sec
+    Start 5: exp_accuracy
+5/5 Test #5: exp_accuracy .....................   Passed    0.04 sec
+
+100% tests passed, 0 tests failed out of 5
+
+Total Test time (real) =   0.88 sec

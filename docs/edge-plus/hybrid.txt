@@ -1,0 +1,41 @@
+WARNING: linker: Warning: unable to normalize "../omp/usr/lib" (ignoring)
+== 混合调度测试 ==
+  [ OK ] 行数不足阈值 -> 全 CPU
+  [ OK ] 拆分后行数守恒
+  [ OK ] GPU 段 >= 阈值且 CPU 至少 1 行
+  [ OK ] gpu_share=1.0 时仍给 CPU 留 1 行（防单点）
+  [ OK ] gpu_share=0 -> 全 CPU
+  [ OK ] rows=0 安全
+  [ OK ] mock 后端初始化
+  [ OK ] mock 零拷贝导入（模拟）
+     max|diff|=0.000e+00  gpu_rows=755 cpu_rows=3341
+  [ OK ] 混合结果与纯 CPU 一致
+  [ OK ] 确实走了 GPU 段
+  [ OK ] CPU 段也参与了
+  [ OK ] 标定出的 gpu_share 合法
+  [ OK ] gpu_share 恒在 [0,1]
+  [ OK ] align_host_import：向上取整到 min_host_align
+  [ OK ] align_host_import：shift 落在 (0, align)
+  [ OK ] align_host_import：导入字节数 = 原长度 + shift
+  [ OK ] align_host_import：已对齐时 shift=0
+  [ OK ] align_host_import：空指针返回失败
+  [ OK ] 零拷贝模式：info 报告支持导入
+  [ OK ] bind() 返回可用的 handle（出参没被按值吞掉）
+  [ OK ] 零拷贝路径：上传字节数 == 0
+  [ OK ] 零拷贝路径结果 == 纯 CPU
+  [ OK ] 上传模式：info 报告不支持零拷贝
+  [ OK ] 上传模式：bind 成功
+     上传模式：uploaded=2064384 bytes (权重 2064384)，max|diff|=0.000e+00
+  [ OK ] 上传路径：上传字节数 == 权重字节数（且仅一次）
+  [ OK ] 上传路径结果 == 纯 CPU（读的是副本，不是原指针）
+GPU fallback: 
+  [ OK ] GPU 失败后 CPU 补齐，结果不变
+  [ OK ] 一次失败后永久退化（不反复试错）
+GPU fallback: 
+     finish 失败：max|diff|=0.000e+00（脏值 1e9 已被覆盖）
+  [ OK ] finish 失败后整段重算 —— GPU 写入的脏值被完全覆盖
+  [ OK ] finish 失败后同样永久退化
+
+[CHECK-SITES] 30  ([OK] 30 / [FAIL] 0 / [SKIP] 0)
+
+全部通过（0 个失败，0 条跳过）

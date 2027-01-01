@@ -63,6 +63,9 @@ static PFN_omni_GetMemoryHostPointerPropertiesEXT load_host_ptr_props(VkDevice d
         gdpa(dev, "vkGetMemoryHostPointerPropertiesEXT"));
 }
 
+#ifdef OMNI_EMBED_SPV
+#include "omni_spv.inc"
+#else
 std::string shader_path(const char* name) {
     const char* dir = std::getenv("OMNI_SHADER_DIR");
     std::string base = dir && *dir ? dir : "core_engine/shaders";
@@ -76,16 +79,18 @@ std::vector<uint32_t> read_spirv(const std::string& path, std::string* err) {
         return {};
     }
     const std::streamsize n = f.tellg();
+    if(n<20 || n%4!=0 || n>16*1024*1024){if(err)*err="invalid shader length";return {};}
     f.seekg(0);
     std::vector<uint32_t> code(static_cast<size_t>(n) / 4);
     f.read(reinterpret_cast<char*>(code.data()), n);
-    if (code.empty() || (n % 4) != 0) {
+    if (!f || code.front()!=0x07230203u) {
         if (err) *err = "SPIR-V 长度不合法: " + path;
         return {};
     }
     return code;
 }
 
+#endif
 class VulkanBackend final : public AccelBackend {
 public:
     ~VulkanBackend() override { destroy(); }
@@ -341,75 +346,62 @@ public:
                 break;
             }
         }
-        if (type_idx == UINT32_MAX) type_idx = 0;
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type_idx;
-        if (vkAllocateMemory(device_, &ai, nullptr, &buf.memory) != VK_SUCCESS) {
-            vkDestroyBuffer(device_, buf.buffer, nullptr);
-            if (err) *err = "vkAllocateMemory 失败（上传路径，显存不足？）";
+        if (type_idx==UINT32_MAX) {
+            vkDestroyBuffer(device_,buf.buffer,nullptr);
+            if (err) *err="no compatible device memory";
             return false;
         }
-        vkBindBufferMemory(device_, buf.buffer, buf.memory, 0);
-
-        // staging：host-visible，一次 memcpy
-        HostBuffer stage;
-        VkBufferCreateInfo sbi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        sbi.size = bytes;
-        sbi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        if (vkCreateBuffer(device_, &sbi, nullptr, &stage.buffer) != VK_SUCCESS) {
-            if (err) *err = "创建 staging buffer 失败";
-            return false;
-        }
-        VkMemoryRequirements sreq{};
-        vkGetBufferMemoryRequirements(device_, stage.buffer, &sreq);
-        VkMemoryAllocateInfo sai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        sai.allocationSize = sreq.size;
-        sai.memoryTypeIndex = UINT32_MAX;
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-            const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            if ((sreq.memoryTypeBits & (1u << i)) &&
-                (mp.memoryTypes[i].propertyFlags & need) == need) {
-                sai.memoryTypeIndex = i;
-                break;
-            }
-        }
-        if (sai.memoryTypeIndex == UINT32_MAX ||
-            vkAllocateMemory(device_, &sai, nullptr, &stage.memory) != VK_SUCCESS) {
-            vkDestroyBuffer(device_, stage.buffer, nullptr);
-            if (err) *err = "分配 staging 内存失败";
-            return false;
-        }
-        vkBindBufferMemory(device_, stage.buffer, stage.memory, 0);
-        vkMapMemory(device_, stage.memory, 0, VK_WHOLE_SIZE, 0, &stage.mapped);
-        std::memcpy(stage.mapped, host_ptr, bytes);
-        stage.bytes = bytes;
-
-        // 一次拷贝 + 等待
-        VkCommandBufferAllocateInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cb.commandPool = cmd_pool_;
-        cb.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cb.commandBufferCount = 1;
+        HostBuffer stage{};
         VkCommandBuffer cmd{};
-        vkAllocateCommandBuffers(device_, &cb, &cmd);
-        VkCommandBufferBeginInfo bi2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi2);
-        VkBufferCopy region{0, 0, bytes};
-        vkCmdCopyBuffer(cmd, stage.buffer, buf.buffer, 1, &region);
-        vkEndCommandBuffer(cmd);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        vkQueueSubmit(queue_, 1, &si, fence_);
-        vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-        vkResetFences(device_, 1, &fence_);
-        vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
-        vkUnmapMemory(device_, stage.memory);
-        vkDestroyBuffer(device_, stage.buffer, nullptr);
-        vkFreeMemory(device_, stage.memory, nullptr);
-
+        auto cleanup=[&](bool ok){
+            if(cmd) vkFreeCommandBuffers(device_,cmd_pool_,1,&cmd);
+            if(stage.mapped) vkUnmapMemory(device_,stage.memory);
+            if(stage.buffer) vkDestroyBuffer(device_,stage.buffer,nullptr);
+            if(stage.memory) vkFreeMemory(device_,stage.memory,nullptr);
+            if(!ok){
+                vkDestroyBuffer(device_,buf.buffer,nullptr);
+                if(buf.memory) vkFreeMemory(device_,buf.memory,nullptr);
+                if(err) *err="Vulkan weight upload failed";
+            }
+            return ok;
+        };
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize=req.size; ai.memoryTypeIndex=type_idx;
+        if(vkAllocateMemory(device_,&ai,nullptr,&buf.memory)!=VK_SUCCESS ||
+           vkBindBufferMemory(device_,buf.buffer,buf.memory,0)!=VK_SUCCESS) return cleanup(false);
+        // On coherent UMA write directly into the final allocation. No staging copy.
+        const auto need=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        void* dst=nullptr;
+        if((mp.memoryTypes[type_idx].propertyFlags & need)==need &&
+           vkMapMemory(device_,buf.memory,0,VK_WHOLE_SIZE,0,&dst)==VK_SUCCESS){
+            std::memcpy(dst,host_ptr,bytes);
+            vkUnmapMemory(device_,buf.memory);
+            std::fprintf(stderr,"[omni] upload=direct bytes=%zu\n",bytes);
+        } else {
+            VkBufferCreateInfo sc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            sc.size=bytes; sc.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            if(vkCreateBuffer(device_,&sc,nullptr,&stage.buffer)!=VK_SUCCESS) return cleanup(false);
+            vkGetBufferMemoryRequirements(device_,stage.buffer,&req);
+            ai.memoryTypeIndex=UINT32_MAX; ai.allocationSize=req.size;
+            for(uint32_t i=0;i<mp.memoryTypeCount;++i)
+                if((req.memoryTypeBits&(1u<<i)) && (mp.memoryTypes[i].propertyFlags&need)==need){ai.memoryTypeIndex=i;break;}
+            if(ai.memoryTypeIndex==UINT32_MAX || vkAllocateMemory(device_,&ai,nullptr,&stage.memory)!=VK_SUCCESS ||
+               vkBindBufferMemory(device_,stage.buffer,stage.memory,0)!=VK_SUCCESS ||
+               vkMapMemory(device_,stage.memory,0,VK_WHOLE_SIZE,0,&stage.mapped)!=VK_SUCCESS) return cleanup(false);
+            std::memcpy(stage.mapped,host_ptr,bytes);
+            VkCommandBufferAllocateInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cb.commandPool=cmd_pool_; cb.commandBufferCount=1; cb.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            if(vkAllocateCommandBuffers(device_,&cb,&cmd)!=VK_SUCCESS || vkBeginCommandBuffer(cmd,&begin)!=VK_SUCCESS) return cleanup(false);
+            VkBufferCopy copy{0,0,bytes}; vkCmdCopyBuffer(cmd,stage.buffer,buf.buffer,1,&copy);
+            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount=1; si.pCommandBuffers=&cmd;
+            if(vkEndCommandBuffer(cmd)!=VK_SUCCESS || vkQueueSubmit(queue_,1,&si,VK_NULL_HANDLE)!=VK_SUCCESS || vkQueueWaitIdle(queue_)!=VK_SUCCESS) return cleanup(false);
+            cleanup(true);
+            std::fprintf(stderr,"[omni] upload=staging bytes=%zu\n",bytes);
+        }
         buf.bytes = bytes;
         buf.zero_copy = false;
         uploaded_bytes_ += bytes;      // 供单测断言"非零拷贝路径确实上传过、且只上传一次"
@@ -433,6 +425,11 @@ public:
                       int64_t rows, int64_t cols, std::string* err) override {
         if (!ready_) {
             if (err) *err = "backend 未初始化";
+            return false;
+        }
+        // Single outstanding dispatch: recycle only after finish waited on its fence.
+        if (pending_.cmd || vkResetDescriptorPool(device_, pool_, 0) != VK_SUCCESS) {
+            if (err) *err = "descriptor pool busy or reset failed";
             return false;
         }
         Buffer w;
@@ -488,13 +485,12 @@ public:
         }
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_for(dtype, err));
-        if (!pipeline_ready_) {
-            vkEndCommandBuffer(cmd);
-            vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
+        const auto pipe=pipeline_for(dtype,err);
+        if (!pipe || vkBeginCommandBuffer(cmd,&bi)!=VK_SUCCESS) {
+            vkFreeCommandBuffers(device_,cmd_pool_,1,&cmd);
             return false;
         }
+        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &set, 0, nullptr);
         struct Push {
             int32_t rows;
@@ -564,7 +560,8 @@ private:
         if (slot->buffer && slot->bytes >= bytes) return slot;
         if (slot->buffer) {
             vkDestroyBuffer(device_, slot->buffer, nullptr);
-            vkFreeMemory(device_, slot->memory, nullptr);
+            if (slot->memory) vkFreeMemory(device_, slot->memory, nullptr);
+            *slot=HostBuffer{};
         }
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = bytes;
@@ -588,17 +585,23 @@ private:
         }
         if (ai.memoryTypeIndex == UINT32_MAX) return nullptr;
         if (vkAllocateMemory(device_, &ai, nullptr, &slot->memory) != VK_SUCCESS) return nullptr;
-        vkBindBufferMemory(device_, slot->buffer, slot->memory, 0);
-        vkMapMemory(device_, slot->memory, 0, VK_WHOLE_SIZE, 0, &slot->mapped);
+        if (vkBindBufferMemory(device_, slot->buffer, slot->memory, 0)!=VK_SUCCESS ||
+            vkMapMemory(device_, slot->memory, 0, VK_WHOLE_SIZE, 0, &slot->mapped)!=VK_SUCCESS) return nullptr;
         slot->bytes = bytes;
         return slot;
     }
 
     VkPipeline pipeline_for(DType dtype, std::string* err) {
-        if (pipeline_ready_) return pipeline_;
+        if (dtype!=DType::Q4_0 && dtype!=DType::Q8_0) return VK_NULL_HANDLE;
+        auto& pipeline_=pipes_[dtype==DType::Q8_0 ? 1 : 0];
+        if (pipeline_) return pipeline_;
+#ifdef OMNI_EMBED_SPV
+        const auto code = dtype==DType::Q8_0 ? std::vector<uint32_t>(spv8,spv8+sizeof(spv8)/4) : std::vector<uint32_t>(spv4,spv4+sizeof(spv4)/4);
+#else
         const char* name = dtype == DType::Q8_0 ? "q8_0_matvec.spv" : "q4_0_matvec.spv";
         const std::string path = shader_path(name);
         std::vector<uint32_t> code = read_spirv(path, err);
+#endif
         if (code.empty()) return VK_NULL_HANDLE;
         VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sm.codeSize = code.size() * 4;
@@ -617,12 +620,13 @@ private:
             if (err) *err = "创建 compute pipeline 失败";
             return VK_NULL_HANDLE;
         }
-        pipeline_ready_ = true;
+
         return pipeline_;
     }
 
     void destroy() {
         if (device_) {
+            vkDeviceWaitIdle(device_);
             for (auto& kv : weights_) {
                 vkDestroyBuffer(device_, kv.second.buffer, nullptr);
                 vkFreeMemory(device_, kv.second.memory, nullptr);
@@ -632,7 +636,7 @@ private:
                 if (hb->buffer) vkDestroyBuffer(device_, hb->buffer, nullptr);
                 if (hb->memory) vkFreeMemory(device_, hb->memory, nullptr);
             }
-            if (pipeline_) vkDestroyPipeline(device_, pipeline_, nullptr);
+            for (auto pipe:pipes_) if(pipe) vkDestroyPipeline(device_,pipe,nullptr);
             if (pipe_layout_) vkDestroyPipelineLayout(device_, pipe_layout_, nullptr);
             if (set_layout_) vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
             if (pool_) vkDestroyDescriptorPool(device_, pool_, nullptr);
@@ -653,11 +657,11 @@ private:
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
-    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pipes_[2]{};
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     bool ready_ = false;
-    bool pipeline_ready_ = false;
+
     HostBuffer host_x_, host_y_;
     Pending pending_;
     double last_ms_ = 0.0;
