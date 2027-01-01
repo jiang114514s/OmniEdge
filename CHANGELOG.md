@@ -2,6 +2,61 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
+## [0.11.0-dev.59] - 2027-01-01
+
+### 主题：真正构建出 APK，并修掉「minSdk=26 却链接 Vulkan 1.1 符号」的隐患
+
+#### 构建结果
+
+`gradle :app:assembleDebug`（Gradle 8.7 / AGP 8.5.2 / NDK 26.1.10909125 / JDK 21）：
+
+- APK：`dist/OmniEdge-debug.apk`，**3,871,137 B**（3.69 MB）
+- sha256：`14a5a351d58e1b3497d1bba516876ecf2f64c92c516284a5a3be1f693157e551`
+- package `com.omniedge.demo`，versionCode 4 / versionName 0.3.0，
+  sdkVersion 26 / targetSdk 34，native-code `arm64-v8a`
+- 内容：`lib/arm64-v8a/libomni_jni.so` 310,264 B、`libc++_shared.so` 1,330,832 B、
+  `classes.dex`/`classes2.dex`/`classes3.dex`、`assets/catalog.json`、
+  `assets/models/README.txt`
+
+#### 改了什么（一处真实缺陷）
+
+第一次构建**链接失败**：
+
+```
+ld.lld: error: undefined symbol: vkGetPhysicalDeviceProperties2
+>>> referenced by omni_vk.cpp:182
+>>> defined in: .../aarch64-linux-android/26/libvulkan.so   ← 没有这个符号
+```
+
+根因：`vkGetPhysicalDeviceProperties2` 是 Vulkan **1.1** 的入口，而
+`android-26` 的 `libvulkan.so` 只导出 1.0 的符号（实测：api 26 该符号
+defined=0，api 31/33/34 才 defined=1）。工程 `minSdk=26`，直接链接它必然失败。
+
+修法：跟项目里已有的 `vkGetMemoryHostPointerPropertiesEXT` 一样，改成用
+`vkGetInstanceProcAddr` 在**运行时**取函数指针；取不到（Vulkan 1.0 设备）
+就跳过这次查询，`min_host_align` 保持 0（=不支持零拷贝导入，上层已有回退）。
+
+改动只落在 `core_engine/src/omni_vk.cpp` 的 `init()` 里，两处：
+- 加 `PFN_omni_GetPhysicalDeviceProperties2` 局部类型 + `vkGetInstanceProcAddr` 动态取
+- 取到就调 `props2`，取不到不做事（不崩、不重复查 1.0 的 `props_`）
+
+#### 验证
+
+- 链接成功、`BUILD SUCCESSFUL`
+- `.so` 的 **undefined vk 符号 52 个，逐个比对 api-26 的 libvulkan.so 导出：missing 0**
+- `vkGetPhysicalDeviceProperties2` 已不在 undefined 列表里（改成运行时取）
+- JNI 11 个符号全部导出：`nativeLoad/Generate/Benchmark/Reset/Stats/Info/Meta/Free/
+  Topology` + `OmniConvert.nativeProbe/nativeConvert`（missing 0）
+- `NEEDED`：libvulkan.so / liblog.so / libandroid.so / libm.so / libc++_shared.so /
+  libdl.so / libc.so
+- aapt2 badging：`native-code: 'arm64-v8a'`、`sdkVersion:'26'`、`targetSdkVersion:'34'`
+
+#### 未验证 / 遗留
+
+- **APK 未安装、未在真机上启动**（本机无 Android 设备）。上面验的是结构/ABI/
+  符号/链接，不是"跑起来了"。
+- 真机性能数字仍来自用户提供的 zip 日志；本机未复现。
+- Vulkan 混合在手机上仍比纯 CPU 慢（此前已如实记录），本轮未改 shader。
 ## [0.11.0-dev.58] - 2027-01-01
 
 ### 主题：x86 默认线程数 4 → 6（实测 +13.7%），并修掉"x86 核数写死 4"

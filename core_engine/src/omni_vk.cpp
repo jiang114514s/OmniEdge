@@ -179,7 +179,26 @@ public:
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         props2.pNext = &host_props;
-        vkGetPhysicalDeviceProperties2(phys_, &props2);
+        // 关键：vkGetPhysicalDeviceProperties2 是 Vulkan **1.1** 的入口，而
+        // android-26 的 libvulkan.so 只导出 1.0 的符号（实测：api 26 的 .so 里
+        // 该符号 defined=0，api 31+ 才有 1）。minSdk=26 的 APK 直接链接它会
+        // 在链接期报 "undefined symbol: vkGetPhysicalDeviceProperties2"。
+        // 跟 vkGetMemoryHostPointerPropertiesEXT 一样，用 vkGetInstanceProcAddr
+        // 在运行时取；取不到就退回 1.0 的 vkGetPhysicalDeviceProperties，
+        // min_host_align 保持默认（0 = 不支持零拷贝导入，上层已有回退）。
+        using PFN_omni_GetPhysicalDeviceProperties2 =
+            void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*);
+        PFN_omni_GetPhysicalDeviceProperties2 pfn_props2 = nullptr;
+        if (const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vkGetInstanceProcAddr)) {
+            pfn_props2 = reinterpret_cast<PFN_omni_GetPhysicalDeviceProperties2>(
+                gipa(instance_, "vkGetPhysicalDeviceProperties2"));
+        }
+        if (pfn_props2) {
+            pfn_props2(phys_, &props2);
+        } else {
+            // Vulkan 1.0 设备：vkGetPhysicalDeviceProperties 的 1.0 结果已经在上面的
+            // props_ 里，这里不需要再查；host_props 保持零初始化（min_host_align=0）。
+        }
         info_.min_host_align = host_props.minImportedHostPointerAlignment;
 
         VkPhysicalDeviceMemoryProperties mp{};
